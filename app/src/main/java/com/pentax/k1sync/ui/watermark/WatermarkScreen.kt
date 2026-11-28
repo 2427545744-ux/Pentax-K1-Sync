@@ -138,6 +138,7 @@ fun WatermarkScreen(viewModel: MainViewModel) {
     var filmCategory by remember { mutableStateOf(FilmCategory.COLOR_NEG) }
     var holdingCompareOriginal by remember { mutableStateOf(false) }
     var showSaveRecipeInput by remember { mutableStateOf(false) }
+    var showDarkroomAdvanced by remember { mutableStateOf(false) }
     var newRecipeName by remember { mutableStateOf("") }
     var newMapFocalText by remember { mutableStateOf("") }
     var newMapLensText by remember { mutableStateOf("") }
@@ -350,6 +351,32 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                             ) {
                                 Text("下一张 ›", color = Color.White, fontSize = 10.sp)
                             }
+                        }
+                    }
+                    if (state.backgroundRawProgress != null && state.pendingRawPhoto != null) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xD6121418))
+                                .border(0.6.dp, WarmAmber.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = state.backgroundRawSpeedText.ifBlank { "后台升级 14-bit RAW..." },
+                                color = WarmAmber,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "取消",
+                                color = InkSecondary,
+                                fontSize = 10.sp,
+                                modifier = Modifier.clickable { viewModel.cancelBackgroundRawUpgrade() }
+                            )
                         }
                     }
                     if (showStudioHistogram && studioHistogram != null) {
@@ -805,19 +832,50 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                                     }
                                 }
 
-                                Text("底片物理画幅（微米尺度颗粒与光晕）", color = InkSecondary, fontSize = 11.sp)
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    items(FilmFormatSpec.entries) { fmt ->
-                                        val sel = spk.filmFormat == fmt
+                                // 4.5 Film Lab Push / Pull Development + Tungsten 85B Daylight Filter!
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("暗房冲洗工艺（迫冲增强反差颗粒 · 减冲柔和细腻）", color = InkSecondary, fontSize = 11.sp)
+                                    if (activeStock.isTungsten) {
                                         Box(
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(if (sel) PentaxGreen.copy(alpha = 0.2f) else MatteCard)
-                                                .border(0.5.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
-                                                .clickable { viewModel.selectSpektraFilmFormat(fmt) }
-                                                .padding(horizontal = 9.dp, vertical = 6.dp)
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(if (spk.tungsten85bActive) WarmAmber.copy(alpha = 0.24f) else MatteCard)
+                                                .border(0.6.dp, if (spk.tungsten85bActive) WarmAmber else HairlineBorder, RoundedCornerShape(7.dp))
+                                                .clickable { viewModel.toggleSpektraTungsten85b() }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
                                         ) {
-                                            Text(fmt.label, color = if (sel) PentaxGreen else InkPrimary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                            Text(
+                                                text = if (spk.tungsten85bActive) "日光 85B ✓" else "日光 85B 校正",
+                                                color = if (spk.tungsten85bActive) WarmAmber else InkPrimary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(-1 to "减冲 -1", 0 to "标准 0", 1 to "迫冲 +1", 2 to "迫冲 +2").forEach { (stops, label) ->
+                                        val sel = spk.pushPullStops == stops
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (sel) PentaxGreen.copy(alpha = 0.20f) else MatteCard)
+                                                .border(0.6.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
+                                                .clickable { viewModel.setSpektraPushPull(stops) }
+                                                .padding(vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                color = if (sel) PentaxGreen else InkPrimary,
+                                                fontSize = 10.sp,
+                                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal
+                                            )
                                         }
                                     }
                                 }
@@ -862,68 +920,7 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                                     }
                                 }
 
-                                // 6. Optical Diffusion Filter (Black Pro-Mist / Glimmerglass / CineBloom)
-                                Text("光学柔光滤镜（前置镜头物理扩散）", color = InkSecondary, fontSize = 11.sp)
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    items(DiffusionFilterFamily.entries) { fam ->
-                                        val sel = spk.diffusionFamily == fam
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(if (sel) PentaxGreen.copy(alpha = 0.2f) else MatteCard)
-                                                .border(0.5.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
-                                                .clickable { viewModel.selectDiffusionFamily(fam) }
-                                                .padding(horizontal = 9.dp, vertical = 6.dp)
-                                        ) {
-                                            Text(fam.label, color = if (sel) PentaxGreen else InkPrimary, fontSize = 11.sp)
-                                        }
-                                    }
-                                }
-                                if (spk.diffusionFamily != DiffusionFilterFamily.OFF) {
-                                    DarkroomSliderCard("柔光滤镜强度 (${spk.diffusionFamily.label})", "${"%.2f".format(spk.diffusionStrength)}", spk.diffusionStrength, 0f..2.0f) { v ->
-                                        viewModel.updateSpektraParams { it.copy(diffusionStrength = v) }
-                                    }
-                                }
-
-                                // 7. Physical Light Leak
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Text("胶片物理漏光 (Light Leak)", color = InkSecondary, fontSize = 11.sp)
-                                    if (spk.leakKind != LightLeakKind.OFF) {
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp)).background(MatteCard)
-                                                .clickable { viewModel.randomizeLightLeakSeed() }
-                                                .padding(horizontal = 7.dp, vertical = 3.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(Icons.Rounded.Shuffle, null, tint = PentaxGreen, modifier = Modifier.size(12.dp))
-                                            Spacer(Modifier.width(3.dp))
-                                            Text("换随机形态", color = PentaxGreen, fontSize = 10.sp)
-                                        }
-                                    }
-                                }
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    items(LightLeakKind.entries) { kind ->
-                                        val sel = spk.leakKind == kind
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(if (sel) WarmAmber.copy(alpha = 0.2f) else MatteCard)
-                                                .border(0.5.dp, if (sel) WarmAmber else HairlineBorder, RoundedCornerShape(8.dp))
-                                                .clickable { viewModel.selectLightLeakKind(kind) }
-                                                .padding(horizontal = 9.dp, vertical = 6.dp)
-                                        ) {
-                                            Text(kind.label, color = if (sel) WarmAmber else InkPrimary, fontSize = 11.sp)
-                                        }
-                                    }
-                                }
-                                if (spk.leakKind != LightLeakKind.OFF) {
-                                    DarkroomSliderCard("漏光强度", "${"%.2f".format(spk.leakAmount)}", spk.leakAmount, 0f..3.0f, defaultValue = 1.0f) { v ->
-                                        viewModel.updateSpektraParams { it.copy(leakAmount = v) }
-                                    }
-                                }
-
-                                // 7.5 B&W Physical Wratten Optical Color Filters (auto-appears on Black & White stocks!)
+                                // 5.5 B&W Physical Wratten Optical Color Filters (auto-appears on Black & White stocks!)
                                 if (activeStock.isBw) {
                                     Text("黑白物理色镜（81 波长柯达 Wratten 滤光片）", color = InkSecondary, fontSize = 11.sp)
                                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -946,43 +943,194 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                                     }
                                 }
 
-                                // 8. Core 6-Stage Darkroom Sliders
-                                DarkroomSliderCard("胶片曝光补偿 (环节 2)", "${"%+.2f".format(spk.exposureCompEv)} EV", spk.exposureCompEv, -4f..4f) { v ->
+                                // 6. Core High-Frequency Darkroom Controls (Exposure, Grain, Halation)
+                                DarkroomSliderCard("胶片曝光补偿 (EV)", "${"%+.2f".format(spk.exposureCompEv)} EV", spk.exposureCompEv, -4f..4f) { v ->
                                     viewModel.updateSpektraParams { it.copy(exposureCompEv = v, autoExposure = false) }
-                                }
-                                if (!spk.scanFilm) {
-                                    DarkroomSliderCard("相纸亮度 (环节 4 · 毫秒重印)", "${"%+.2f".format(spk.printBrightnessEv)} EV", spk.printBrightnessEv, -2.5f..2.5f) { v ->
-                                        viewModel.updateSpektraParams { it.copy(printBrightnessEv = v) }
-                                    }
-                                }
-                                DarkroomSliderCard("高光物理光晕 Halation", "${"%.2f".format(spk.halationAmount)}", spk.halationAmount, 0f..3.0f, defaultValue = 1.0f) { v ->
-                                    viewModel.updateSpektraParams { it.copy(halationActive = v > 0.02f, halationAmount = v) }
                                 }
                                 DarkroomSliderCard("物理银盐颗粒 Grain", "${"%.2f".format(spk.grainAmount)}", spk.grainAmount, 0f..2.0f, defaultValue = 1.0f) { v ->
                                     viewModel.updateSpektraParams { it.copy(grainActive = v > 0.02f, grainAmount = v) }
                                 }
-                                DarkroomSliderCard("DIR 成色剂层间抑制", "${"%.2f".format(spk.dirCouplersAmount)}", spk.dirCouplersAmount, 0f..1.6f, defaultValue = 1.0f) { v ->
-                                    viewModel.updateSpektraParams { it.copy(dirCouplersActive = v > 0.02f, dirCouplersAmount = v) }
+                                DarkroomSliderCard("高光物理光晕 Halation", "${"%.2f".format(spk.halationAmount)}", spk.halationAmount, 0f..3.0f, defaultValue = 1.0f) { v ->
+                                    viewModel.updateSpektraParams { it.copy(halationActive = v > 0.02f, halationAmount = v) }
                                 }
 
-                                // 9. Physical Enlarger Calibration (refined ±25 CC global lamp shift, plus 1-tap jump to PS Blend Grading!)
-                                if (!spk.scanFilm) {
-                                    HorizontalDivider(thickness = 0.5.dp, color = SubtleDivider)
+                                // 7. Collapsible Advanced Darkroom Controls (Paper Brightness, Enlarger CC, DIR, Format, Diffusion, Light Leak)
+                                val advModifiedCount = listOf(
+                                    !spk.scanFilm && abs(spk.printBrightnessEv) >= 0.01f,
+                                    !spk.scanFilm && (abs(spk.mFilterShift) >= 0.01f || abs(spk.yFilterShift) >= 0.01f),
+                                    abs(spk.dirCouplersAmount - 1.0f) >= 0.02f || !spk.dirCouplersActive,
+                                    spk.filmFormat != FilmFormatSpec.FORMAT_135,
+                                    spk.diffusionFamily != DiffusionFilterFamily.OFF,
+                                    spk.leakKind != LightLeakKind.OFF
+                                ).count { it }
+
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MatteCard)
+                                        .border(
+                                            0.5.dp,
+                                            if (advModifiedCount > 0) WarmAmber.copy(alpha = 0.5f) else HairlineBorder,
+                                            RoundedCornerShape(12.dp)
+                                        )
+                                ) {
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { showDarkroomAdvanced = !showDarkroomAdvanced }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text("物理放大机校色 (全局光源 · 建议微调)", color = InkSecondary, fontSize = 11.sp)
-                                        if (abs(spk.mFilterShift) >= 0.01f || abs(spk.yFilterShift) >= 0.01f) {
-                                            Text("归零", color = PentaxGreen, fontSize = 11.sp, modifier = Modifier.clickable { viewModel.resetSpektraEnlargerFilters() })
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "暗房进阶调节",
+                                                color = InkPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "相纸亮度 · 放大机校色 · 画幅 · DIR · 柔光 · 漏光",
+                                                color = InkSecondary,
+                                                fontSize = 10.sp
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            if (advModifiedCount > 0) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(WarmAmber.copy(alpha = 0.20f))
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "已调 $advModifiedCount 项",
+                                                        color = WarmAmber,
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = if (showDarkroomAdvanced) "收起 ▴" else "展开 ▾",
+                                                color = PentaxGreen,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
                                         }
                                     }
-                                    DarkroomSliderCard("光源品红 ↔ 绿校正 (±25 CC)", "${"%+.0f".format(spk.mFilterShift * 25f)} CC", spk.mFilterShift, -1.0f..1.0f) { v ->
-                                        viewModel.updateSpektraParams { it.copy(mFilterShift = v) }
-                                    }
-                                    DarkroomSliderCard("光源黄 ↔ 蓝校正 (±25 CC)", "${"%+.0f".format(spk.yFilterShift * 25f)} CC", spk.yFilterShift, -1.0f..1.0f) { v ->
-                                        viewModel.updateSpektraParams { it.copy(yFilterShift = v) }
+
+                                    if (showDarkroomAdvanced) {
+                                        HorizontalDivider(thickness = 0.5.dp, color = SubtleDivider)
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(9.dp)
+                                        ) {
+                                            if (!spk.scanFilm) {
+                                                DarkroomSliderCard("相纸亮度 (放大机毫秒重印)", "${"%+.2f".format(spk.printBrightnessEv)} EV", spk.printBrightnessEv, -2.5f..2.5f) { v ->
+                                                    viewModel.updateSpektraParams { it.copy(printBrightnessEv = v) }
+                                                }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text("物理放大机校色 (全局光源 · 建议微调)", color = InkSecondary, fontSize = 11.sp)
+                                                    if (abs(spk.mFilterShift) >= 0.01f || abs(spk.yFilterShift) >= 0.01f) {
+                                                        Text("归零", color = PentaxGreen, fontSize = 11.sp, modifier = Modifier.clickable { viewModel.resetSpektraEnlargerFilters() })
+                                                    }
+                                                }
+                                                DarkroomSliderCard("光源品红 ↔ 绿校正 (±25 CC)", "${"%+.0f".format(spk.mFilterShift * 25f)} CC", spk.mFilterShift, -1.0f..1.0f) { v ->
+                                                    viewModel.updateSpektraParams { it.copy(mFilterShift = v) }
+                                                }
+                                                DarkroomSliderCard("光源黄 ↔ 蓝校正 (±25 CC)", "${"%+.0f".format(spk.yFilterShift * 25f)} CC", spk.yFilterShift, -1.0f..1.0f) { v ->
+                                                    viewModel.updateSpektraParams { it.copy(yFilterShift = v) }
+                                                }
+                                            }
+
+                                            DarkroomSliderCard("DIR 成色剂层间抑制", "${"%.2f".format(spk.dirCouplersAmount)}", spk.dirCouplersAmount, 0f..1.6f, defaultValue = 1.0f) { v ->
+                                                viewModel.updateSpektraParams { it.copy(dirCouplersActive = v > 0.02f, dirCouplersAmount = v) }
+                                            }
+
+                                            Text("底片物理画幅（微米尺度颗粒与光晕）", color = InkSecondary, fontSize = 11.sp)
+                                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                items(FilmFormatSpec.entries) { fmt ->
+                                                    val sel = spk.filmFormat == fmt
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .background(if (sel) PentaxGreen.copy(alpha = 0.2f) else ObsidianBg)
+                                                            .border(0.5.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
+                                                            .clickable { viewModel.selectSpektraFilmFormat(fmt) }
+                                                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                                                    ) {
+                                                        Text(fmt.label, color = if (sel) PentaxGreen else InkPrimary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                                    }
+                                                }
+                                            }
+
+                                            Text("光学柔光滤镜（前置镜头物理扩散）", color = InkSecondary, fontSize = 11.sp)
+                                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                items(DiffusionFilterFamily.entries) { fam ->
+                                                    val sel = spk.diffusionFamily == fam
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .background(if (sel) PentaxGreen.copy(alpha = 0.2f) else ObsidianBg)
+                                                            .border(0.5.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
+                                                            .clickable { viewModel.selectDiffusionFamily(fam) }
+                                                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                                                    ) {
+                                                        Text(fam.label, color = if (sel) PentaxGreen else InkPrimary, fontSize = 11.sp)
+                                                    }
+                                                }
+                                            }
+                                            if (spk.diffusionFamily != DiffusionFilterFamily.OFF) {
+                                                DarkroomSliderCard("柔光滤镜强度 (${spk.diffusionFamily.label})", "${"%.2f".format(spk.diffusionStrength)}", spk.diffusionStrength, 0f..2.0f) { v ->
+                                                    viewModel.updateSpektraParams { it.copy(diffusionStrength = v) }
+                                                }
+                                            }
+
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                                Text("胶片物理漏光 (Light Leak)", color = InkSecondary, fontSize = 11.sp)
+                                                if (spk.leakKind != LightLeakKind.OFF) {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(6.dp)).background(ObsidianBg)
+                                                            .clickable { viewModel.randomizeLightLeakSeed() }
+                                                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Icon(Icons.Rounded.Shuffle, null, tint = PentaxGreen, modifier = Modifier.size(12.dp))
+                                                        Spacer(Modifier.width(3.dp))
+                                                        Text("换随机形态", color = PentaxGreen, fontSize = 10.sp)
+                                                    }
+                                                }
+                                            }
+                                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                items(LightLeakKind.entries) { kind ->
+                                                    val sel = spk.leakKind == kind
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .background(if (sel) WarmAmber.copy(alpha = 0.2f) else ObsidianBg)
+                                                            .border(0.5.dp, if (sel) WarmAmber else HairlineBorder, RoundedCornerShape(8.dp))
+                                                            .clickable { viewModel.selectLightLeakKind(kind) }
+                                                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                                                    ) {
+                                                        Text(kind.label, color = if (sel) WarmAmber else InkPrimary, fontSize = 11.sp)
+                                                    }
+                                                }
+                                            }
+                                            if (spk.leakKind != LightLeakKind.OFF) {
+                                                DarkroomSliderCard("漏光强度", "${"%.2f".format(spk.leakAmount)}", spk.leakAmount, 0f..3.0f, defaultValue = 1.0f) { v ->
+                                                    viewModel.updateSpektraParams { it.copy(leakAmount = v) }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1009,7 +1157,7 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                         }
                     }
 
-                    StudioPanelTab.PS_GRADE -> PsColorGradingPanel(state = state, viewModel = viewModel)
+                    StudioPanelTab.PS_GRADE -> PsColorGradingPanel(state = state, viewModel = viewModel, onJumpToDarkroom = { activePanel = StudioPanelTab.LUT })
 
                     StudioPanelTab.CROP -> {
                         Column(

@@ -4,6 +4,9 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -148,6 +151,11 @@ data class WatermarkEditorState(
     val croppedOriginalBitmap: Bitmap? = null,
     val gradedNoWatermarkBitmap: Bitmap? = null,
     val previewBitmap: Bitmap? = null,
+    val clippingPreviewBitmap: Bitmap? = null,
+    val showClippingWarning: Boolean = false,
+    val pendingRawPhoto: CameraPhoto? = null,
+    val backgroundRawProgress: Float? = null,
+    val backgroundRawSpeedText: String = "",
     val fullscreenHighResBitmap: Bitmap? = null,
     val isLoadingFullscreenHd: Boolean = false,
     val cameraPickerMode: StudioCameraPickerMode = StudioCameraPickerMode.NONE,
@@ -390,6 +398,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var liveHistJob: Job? = null
     private var studioHistJob: Job? = null
     private var batchWatermarkJob: Job? = null
+    private var backgroundRawUpgradeJob: Job? = null
 
     private var rawLatestLiveFrame: Bitmap? = null
     private var liveViewJob: Job? = null
@@ -619,6 +628,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleMockMode(enabled: Boolean) {
         stopLiveView()
+        backgroundRawUpgradeJob?.cancel()
         stopCameraSyncWatcher(disableTether = true)
         closePhotoDetail()
         closeCompare()
@@ -1283,9 +1293,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val bmp = pair.first
             val exif = pair.second
             if (bmp != null) {
+                backgroundRawUpgradeJob?.cancel(); backgroundRawUpgradeJob = null
                 clearStudioHistory()
                 releaseSpektraSession()
-                cleanRawStudioCache(keepFilePath = null)
                 val nextCfg = WatermarkConfig.fromExif(enrichExifWithManualLens(exif), _watermarkState.value.config)
                 _watermarkState.update {
                     it.copy(
@@ -1296,6 +1306,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         unCroppedGradedBitmap = bmp,
                         croppedOriginalBitmap = null,
                         gradedNoWatermarkBitmap = null,
+                        pendingRawPhoto = null,
+                        backgroundRawProgress = null,
+                        backgroundRawSpeedText = "",
                         fullscreenHighResBitmap = null,
                         sourceFileName = photo.file,
                         config = nextCfg,
@@ -1321,20 +1334,111 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelBackgroundRawUpgrade() {
+        backgroundRawUpgradeJob?.cancel()
+        backgroundRawUpgradeJob = null
+        _watermarkState.update {
+            it.copy(
+                pendingRawPhoto = null,
+                backgroundRawProgress = null,
+                backgroundRawSpeedText = ""
+            )
+        }
+        showToast("已取消后台 RAW 升级，继续基于代理图编辑")
+    }
+
+    /**
+     * Checks whether the requested K-1 RAW file already exists locally (either in session `raw_studio` cache
+     * or previously downloaded into public `Download/PentaxK1_RAW/`) for 0-second instant darkroom opening!
+     */
+    private suspend fun findExistingLocalRawFile(rawFileName: String): File? = withContext(Dispatchers.IO) {
+        val studioDir = rawStudioCacheDir().apply { mkdirs() }
+        val cached = File(studioDir, rawFileName)
+        if (cached.exists() && cached.length() > 1_000_000L) {
+            cached.setLastModified(System.currentTimeMillis())
+            return@withContext cached
+        }
+        val ctx = getApplication<Application>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val proj = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.SIZE)
+                val sel = "${MediaStore.Downloads.DISPLAY_NAME} = ?"
+                ctx.contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    proj,
+                    sel,
+                    arrayOf(rawFileName),
+                    "${MediaStore.Downloads.DATE_MODIFIED} DESC"
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idCol = cursor.getColumnIndex(MediaStore.Downloads._ID)
+                        val sizeCol = cursor.getColumnIndex(MediaStore.Downloads.SIZE)
+                        val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                        if (idCol >= 0 && size > 1_000_000L) {
+                            val id = cursor.getLong(idCol)
+                            val uri = android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                            trimRawStudioSessionCache(keepCount = 2)
+                            val tmp = File(studioDir, "$rawFileName.copy")
+                            ctx.contentResolver.openInputStream(uri)?.use { ins ->
+                                FileOutputStream(tmp).use { fos -> ins.copyTo(fos, 64 * 1024) }
+                            }
+                            if (tmp.exists() && tmp.length() > 1_000_000L) {
+                                if (cached.exists()) cached.delete()
+                                tmp.renameTo(cached)
+                                return@withContext cached
+                            } else {
+                                tmp.delete()
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val pubDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PentaxK1_RAW")
+            val pubFile = File(pubDir, rawFileName)
+            if (pubFile.exists() && pubFile.length() > 1_000_000L) {
+                return@withContext pubFile
+            }
+        }
+        null
+    }
+
+    private fun trimRawStudioSessionCache(keepCount: Int = 2) {
+        try {
+            val dir = rawStudioCacheDir()
+            if (!dir.exists()) return
+            dir.listFiles()
+                ?.filter { !it.name.endsWith(".part") }
+                ?.sortedByDescending { it.lastModified() }
+                ?.drop(keepCount)
+                ?.forEach { it.delete() }
+        } catch (_: Exception) {
+        }
+    }
+
     fun sendRawPhotoToSpektraStudio(photo: CameraPhoto) {
         val rawPhoto = photo.companionRaw ?: photo
         closePhotoDetail()
         closeCompare()
+        backgroundRawUpgradeJob?.cancel()
+        backgroundRawUpgradeJob = null
         _activeTab.value = AppTab.WATERMARK
+
         viewModelScope.launch {
             _watermarkState.update {
                 it.copy(
                     colorGradeMode = ColorGradeMode.SPEKTRA_DARKROOM,
                     isRendering = true,
-                    spektraStatusText = "正在从 K-1 拉取 14-bit RAW (${rawPhoto.file})..."
+                    pendingRawPhoto = null,
+                    backgroundRawProgress = null,
+                    backgroundRawSpeedText = "",
+                    spektraStatusText = "正在载入 ${rawPhoto.file}..."
                 )
             }
             val exif = _photoExifMap.value[photo.uniqueId] ?: repo.fetchPhotoExif(rawPhoto)
+
             if (_isMockMode.value) {
                 val bmp = _previewBitmaps.value[photo.uniqueId] ?: repo.loadPreviewWithExif(photo).getOrNull()?.first
                 if (bmp != null) {
@@ -1343,8 +1447,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _watermarkState.update {
                         it.copy(
                             sourceBitmap = bmp,
+                            sourceCameraPhoto = photo,
                             sourceRawPath = null,
                             isRawSource = false,
+                            unCroppedGradedBitmap = bmp,
+                            croppedOriginalBitmap = null,
+                            gradedNoWatermarkBitmap = null,
+                            fullscreenHighResBitmap = null,
                             sourceFileName = rawPhoto.file,
                             config = nextCfg,
                             cropConfig = CropStraightenConfig(),
@@ -1352,50 +1461,196 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     triggerWatermarkPreview(0L)
-                    showToast("演示模式已送入 Spektra 81波长暗房（连真机可直解 14-bit PEF/DNG）")
+                    showToast("演示模式已载入物理暗房（真实 K-1 连接时自动使用 14-bit PEF/DNG）")
                 }
                 return@launch
             }
 
-            val cacheFile = withContext(Dispatchers.IO) {
-                val dir = File(getApplication<Application>().cacheDir, "raw_studio").apply { mkdirs() }
-                dir.listFiles()?.forEach { it.delete() }
-                File(dir, rawPhoto.file)
-            }
-            enterExclusiveTransferMode()
-            val streamRes = try {
-                val tRaw0 = System.currentTimeMillis()
-                val compat = _useOkHttpCompatDownload.value
-                withContext(Dispatchers.IO) {
-                    FileOutputStream(cacheFile).use { fos ->
-                        repo.downloadPhotoToStream(rawPhoto, DownloadQuality.RAW, fos, useOkHttpCompat = compat) { read, total ->
-                            val pct = if (total > 0) ((read * 100) / total).toInt() else 0
-                            val sec = ((System.currentTimeMillis() - tRaw0).coerceAtLeast(100L)) / 1000.0
-                            val mbps = (read / (1024.0 * 1024.0)) / sec
-                            _watermarkState.update { it.copy(spektraStatusText = "流式拉取 RAW ${rawPhoto.file} $pct% (${"%.1f".format(mbps)} MB/s)...") }
-                        }
-                    }
-                }
-            } finally {
-                exitExclusiveTransferMode()
-            }
-            streamRes.onSuccess {
-                // Read only first 256 KB header for EXIF (zero 45MB ByteArray allocation!)
+            // 1. Instant 0-second local hit if this RAW is already in session cache or Download/PentaxK1_RAW!
+            val existingLocal = findExistingLocalRawFile(rawPhoto.file)
+            if (existingLocal != null) {
                 val parsedExif = withContext(Dispatchers.IO) {
-                    val head = cacheFile.inputStream().use { ins ->
+                    val head = existingLocal.inputStream().use { ins ->
                         val buf = ByteArray(262_144)
                         val n = ins.read(buf)
                         if (n > 0) buf.copyOf(n) else ByteArray(0)
                     }
                     mergeExif(PentaxExifReader.parse(head), exif)
                 }
-                openRawFileIntoStudio(cacheFile, rawPhoto.file, parsedExif, sourceCamPhoto = photo)
-            }.onFailure { err ->
-                try { cacheFile.delete() } catch (_: Exception) {}
-                _watermarkState.update { it.copy(isRendering = false) }
-                showToast("拉取 K-1 RAW 失败: ${err.localizedMessage}")
+                openRawFileIntoStudio(existingLocal, rawPhoto.file, parsedExif, sourceCamPhoto = photo)
+                showToast("秒开本地已缓存 14-bit RAW：${rawPhoto.file}")
+                return@launch
+            }
+
+            // 2. Instant Proxy Open (0~1.5s): Grab 1600px preview from RAM cache or quick ?size=view fetch so user edits IMMEDIATELY!
+            val cachedProxy = _previewBitmaps.value[photo.uniqueId] ?: repo.getCachedPreview(photo)
+            val proxyResult = if (cachedProxy != null) {
+                cachedProxy to exif
+            } else {
+                val res = repo.loadPreviewWithExif(photo).getOrNull()
+                if (res != null) res.first to mergeExif(res.second, exif) else null
+            }
+
+            if (proxyResult != null) {
+                val (proxyBmp, proxyExif) = proxyResult
+                clearStudioHistory()
+                releaseSpektraSession()
+                val nextCfg = WatermarkConfig.fromExif(enrichExifWithManualLens(proxyExif), _watermarkState.value.config)
+                _watermarkState.update { st ->
+                    st.copy(
+                        sourceBitmap = proxyBmp,
+                        sourceCameraPhoto = photo,
+                        sourceRawPath = null,
+                        isRawSource = false,
+                        pendingRawPhoto = rawPhoto,
+                        backgroundRawProgress = 0f,
+                        backgroundRawSpeedText = "代理图已秒开 · 后台拉取 14-bit RAW...",
+                        unCroppedGradedBitmap = proxyBmp,
+                        croppedOriginalBitmap = null,
+                        gradedNoWatermarkBitmap = null,
+                        fullscreenHighResBitmap = null,
+                        sourceFileName = rawPhoto.file,
+                        colorGradeMode = ColorGradeMode.SPEKTRA_DARKROOM,
+                        config = nextCfg,
+                        cropConfig = CropStraightenConfig(),
+                        spektraParams = st.spektraParams.copy(
+                            rawCustomWb = false,
+                            autoExposure = true,
+                            exposureCompEv = 0f,
+                            cFilterNeutral = null,
+                            mFilterNeutral = null,
+                            yFilterNeutral = null,
+                            sceneLatitudeActive = false,
+                            sceneLatitudeDeltaJson = null
+                        ),
+                        spektraLatitude = null
+                    )
+                }
+                triggerWatermarkPreview(0L)
+                showToast("代理图已秒开，可直接修图；14-bit 真 RAW 正在后台静默升级")
+            }
+
+            // 3. Silent Background 14-bit RAW Stream + Seamless Zero-Loss Hot-Swap (keeps ALL user edits!)
+            val hadProxy = (proxyResult != null)
+            backgroundRawUpgradeJob = viewModelScope.launch(Dispatchers.IO) {
+                val studioDir = rawStudioCacheDir().apply { mkdirs() }
+                trimRawStudioSessionCache(keepCount = 2)
+                val partFile = File(studioDir, "${rawPhoto.file}.part")
+                val finalFile = File(studioDir, rawPhoto.file)
+                enterExclusiveTransferMode()
+                val streamRes = try {
+                    val tRaw0 = System.currentTimeMillis()
+                    val compat = _useOkHttpCompatDownload.value
+                    FileOutputStream(partFile).use { fos ->
+                        repo.downloadPhotoToStream(rawPhoto, DownloadQuality.RAW, fos, useOkHttpCompat = compat) { read, total ->
+                            val frac = if (total > 0L) (read.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                            val pct = (frac * 100f).toInt()
+                            val sec = ((System.currentTimeMillis() - tRaw0).coerceAtLeast(100L)) / 1000.0
+                            val mbps = (read / (1024.0 * 1024.0)) / sec
+                            val speedLabel = if (mbps >= 0.1) "${"%.1f".format(mbps)} MB/s" else "${(read / sec / 1024.0).toInt()} KB/s"
+                            _watermarkState.update { st ->
+                                if (hadProxy && st.pendingRawPhoto?.uniqueId != rawPhoto.uniqueId) st
+                                else st.copy(
+                                    backgroundRawProgress = frac,
+                                    backgroundRawSpeedText = "后台升级 14-bit RAW $pct% · $speedLabel",
+                                    spektraStatusText = if (hadProxy) st.spektraStatusText else "流式拉取 RAW ${rawPhoto.file} $pct% ($speedLabel)..."
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    exitExclusiveTransferMode()
+                }
+
+                streamRes.onSuccess {
+                    if (finalFile.exists()) finalFile.delete()
+                    if (!partFile.renameTo(finalFile)) {
+                        partFile.copyTo(finalFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    finalFile.setLastModified(System.currentTimeMillis())
+
+                    val head = finalFile.inputStream().use { ins ->
+                        val buf = ByteArray(262_144)
+                        val n = ins.read(buf)
+                        if (n > 0) buf.copyOf(n) else ByteArray(0)
+                    }
+                    val parsedExif = mergeExif(PentaxExifReader.parse(head), exif)
+
+                    if (!hadProxy) {
+                        openRawFileIntoStudio(finalFile, rawPhoto.file, parsedExif, sourceCamPhoto = photo)
+                        return@onSuccess
+                    }
+
+                    // Check if user is still editing this exact proxy photo; if so, hot-swap silently keeping ALL edits!
+                    val curSt = _watermarkState.value
+                    if (curSt.pendingRawPhoto?.uniqueId == rawPhoto.uniqueId) {
+                        upgradeProxyToRealRaw(finalFile, rawPhoto.file, parsedExif, photo)
+                    }
+                }.onFailure { err ->
+                    try { partFile.delete() } catch (_: Exception) {}
+                    _watermarkState.update { st ->
+                        if (st.pendingRawPhoto?.uniqueId == rawPhoto.uniqueId || !hadProxy) {
+                            st.copy(
+                                isRendering = false,
+                                pendingRawPhoto = null,
+                                backgroundRawProgress = null,
+                                backgroundRawSpeedText = ""
+                            )
+                        } else st
+                    }
+                    showToast(if (hadProxy) "后台拉取真 RAW 中断（可继续基于代理图修图）" else "拉取 K-1 RAW 失败: ${err.localizedMessage}")
+                }
             }
         }
+    }
+
+    /**
+     * Seamlessly upgrades the currently open proxy photo to the newly downloaded 14-bit RAW
+     * while preserving 100% of the user's film stock, exposure, print paper, PS color grading, crop, and watermark edits!
+     */
+    private suspend fun upgradeProxyToRealRaw(
+        rawFile: File,
+        displayName: String,
+        parsedExif: PhotoExif,
+        sourceCamPhoto: CameraPhoto
+    ) {
+        val (fallbackBmp, asShotWb) = withContext(Dispatchers.IO) {
+            if (SpektraNativeBridge.isNativeLibraryLoaded) {
+                val wbReply = SpektraNativeBridge.nativeReadRawAsShotWb(rawFile.absolutePath)
+                val wbPair = SpektraNativeBridge.parseAsShotWb(wbReply)
+                val preview = SpektraNativeBridge.nativeDecodeRawPreview(rawFile.absolutePath, 1600)
+                preview to wbPair
+            } else null to (5500f to 0f)
+        }
+        releaseSpektraSession()
+        val nextCfg = WatermarkConfig.fromExif(enrichExifWithManualLens(parsedExif), _watermarkState.value.config)
+        _watermarkState.update { st ->
+            if (st.pendingRawPhoto?.uniqueId != (sourceCamPhoto.companionRaw ?: sourceCamPhoto).uniqueId) return@update st
+            st.copy(
+                sourceBitmap = fallbackBmp ?: st.sourceBitmap,
+                sourceCameraPhoto = sourceCamPhoto,
+                sourceRawPath = rawFile.absolutePath,
+                isRawSource = true,
+                pendingRawPhoto = null,
+                backgroundRawProgress = null,
+                backgroundRawSpeedText = "",
+                croppedOriginalBitmap = null,
+                gradedNoWatermarkBitmap = null,
+                fullscreenHighResBitmap = null,
+                sourceFileName = displayName,
+                config = nextCfg,
+                asShotTempKelvin = asShotWb.first,
+                asShotTint = asShotWb.second,
+                spektraParams = if (st.spektraParams.rawCustomWb) st.spektraParams else st.spektraParams.copy(
+                    rawTempKelvin = asShotWb.first,
+                    rawTint = asShotWb.second
+                ),
+                spektraStatusText = "${st.spektraDeviceName.ifBlank { "Vulkan GPU" }} · 14-bit 真 RAW 已无感接管"
+            )
+        }
+        triggerWatermarkPreview(0L)
+        showToast("已无感升级为 14-bit 真 RAW（$displayName），已保留全部调色参数")
     }
 
     // ---------------------------------------------------------
@@ -2403,11 +2658,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cameraFilter = keptCameraFilter,
                 cFilterNeutral = null, mFilterNeutral = null, yFilterNeutral = null,
                 mFilterShift = 0f, yFilterShift = 0f,
+                tungsten85bActive = if (stock.isTungsten) cur.tungsten85bActive else false,
                 sceneLatitudeActive = false, sceneLatitudeDeltaJson = null
             )
         } else {
             cur.copy(
                 filmStockId = stock.id, scanFilm = false,
+                tungsten85bActive = if (stock.isTungsten) cur.tungsten85bActive else false,
                 printStockId = stock.defaultPrintPaperId ?: cur.printStockId,
                 cameraFilter = keptCameraFilter,
                 cFilterNeutral = null, mFilterNeutral = null, yFilterNeutral = null,
@@ -2746,6 +3003,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setSpektraPushPull(stops: Int) {
+        val clamped = stops.coerceIn(-1, 2)
+        if (_watermarkState.value.spektraParams.pushPullStops == clamped) return
+        recordStudioHistory()
+        _watermarkState.update { st ->
+            st.copy(
+                spektraParams = st.spektraParams.copy(pushPullStops = clamped),
+                fullscreenHighResBitmap = null
+            )
+        }
+        triggerWatermarkPreview(20L)
+        val desc = when (clamped) {
+            -1 -> "减冲 -1：缩短显影 · 柔和低反差 · 极细颗粒"
+            1 -> "迫冲 +1：延长显影 · 反差更硬朗 · 颗粒微增"
+            2 -> "迫冲 +2：高反差暗房颗粒 · 适合弱光纪实"
+            else -> "标准冲洗 0：还原胶片出厂标准反差与颗粒"
+        }
+        showToast(desc)
+    }
+
+    fun toggleSpektraTungsten85b() {
+        recordStudioHistory()
+        val next = !_watermarkState.value.spektraParams.tungsten85bActive
+        _watermarkState.update { st ->
+            st.copy(
+                spektraParams = st.spektraParams.copy(tungsten85bActive = next),
+                fullscreenHighResBitmap = null
+            )
+        }
+        triggerWatermarkPreview(15L)
+        showToast(if (next) "已挂载 Wratten 85B 日光琥珀滤镜（平衡 3200K 灯光片户外偏蓝）" else "已卸下 85B 滤镜，恢复 3200K 灯光片冷调")
+    }
+
+    fun toggleClippingWarning() {
+        val next = !_watermarkState.value.showClippingWarning
+        _watermarkState.update { it.copy(showClippingWarning = next, clippingPreviewBitmap = if (next) it.clippingPreviewBitmap else null) }
+        if (next) {
+            val target = _watermarkState.value.gradedNoWatermarkBitmap ?: _watermarkState.value.previewBitmap
+            if (target != null) {
+                viewModelScope.launch {
+                    val overlay = PostDarkroomAdjuster.renderClippingOverlay(target)
+                    _watermarkState.update { st -> if (st.showClippingWarning) st.copy(clippingPreviewBitmap = overlay) else st }
+                }
+            }
+            showToast("溢出提示已开：红色=死白过曝 · 蓝色=死黑欠曝（仅预览显示，不写入成片）")
+        }
+    }
+
     fun toggleSpektraDisplayCalibrate() {
         recordStudioHistory()
         val next = !_watermarkState.value.spektraParams.displayToneCalibrate
@@ -2871,7 +3176,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _watermarkState.update { it.copy(isLoadingFullscreenHd = true) }
             try {
                 val hdState = st.copy(config = st.config.copy(highQualityExport = false))
-                val bmp = renderFullPipeline(hdState, isExport = true, exportMaxEdgeOverride = 2800)?.first
+                val snap = if (st.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM && spektraSessionHandle != 0L && SpektraNativeBridge.isNativeLibraryLoaded) withContext(Dispatchers.IO) { SpektraNativeBridge.nativeGetSessionDisplayCal(spektraSessionHandle) } else null
+                val bmp = renderFullPipeline(hdState, isExport = true, exportMaxEdgeOverride = 2800, lockedCalSnap = snap)?.first
                 _watermarkState.update {
                     it.copy(fullscreenHighResBitmap = bmp ?: it.fullscreenHighResBitmap)
                 }
@@ -2999,9 +3305,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val parsedExif = enrichExifWithManualLens(PentaxExifReader.parse(rawBytes))
                 val nextConfig = WatermarkConfig.fromExif(parsedExif, _watermarkState.value.config)
 
+                backgroundRawUpgradeJob?.cancel(); backgroundRawUpgradeJob = null
                 clearStudioHistory()
                 releaseSpektraSession()
-                cleanRawStudioCache(keepFilePath = null)
                 _watermarkState.update { state ->
                     state.copy(
                         sourceBitmap = bmp,
@@ -3011,6 +3317,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         unCroppedGradedBitmap = bmp,
                         croppedOriginalBitmap = null,
                         gradedNoWatermarkBitmap = null,
+                        pendingRawPhoto = null,
+                        backgroundRawProgress = null,
+                        backgroundRawSpeedText = "",
                         fullscreenHighResBitmap = null,
                         sourceFileName = resolveUriDisplayName(uri).ifBlank { "PENTAX_${System.currentTimeMillis() % 100000}.jpg" },
                         config = nextConfig,
@@ -3132,27 +3441,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         state: WatermarkEditorState,
         isExport: Boolean,
         overrideSourceBitmap: Bitmap? = null,
-        exportMaxEdgeOverride: Int? = null
+        exportMaxEdgeOverride: Int? = null,
+        lockedCalSnap: FloatArray? = null
     ): Bitmap? = withContext(Dispatchers.IO) {
         if (isExport) {
             if (!ensureSpektraEngineReady()) return@withContext null
             val p = state.spektraParams
             val paramsJson = p.toEngineJson()
+            val lGain = if (lockedCalSnap != null && lockedCalSnap.size >= 3 && lockedCalSnap[2] > 0.5f) lockedCalSnap[0] else 0f
+            val lGamma = if (lockedCalSnap != null && lockedCalSnap.size >= 3 && lockedCalSnap[2] > 0.5f) lockedCalSnap[1] else 0f
+            val tPrevP50 = if (lockedCalSnap != null && lockedCalSnap.size >= 6 && lockedCalSnap[5] > 0.5f) lockedCalSnap[3] else 0f
+            val tPrevP98 = if (lockedCalSnap != null && lockedCalSnap.size >= 6 && lockedCalSnap[5] > 0.5f) lockedCalSnap[4] else 0f
 
             if (state.isRawSource && !state.sourceRawPath.isNullOrBlank()) {
                 _watermarkState.update { it.copy(spektraStatusText = "LibRaw 全分辨率分带暗房渲染中 (零黑块防缩图)...") }
                 val outBmp = if (exportMaxEdgeOverride != null) {
-                    // HD fullscreen inspection (~2800px) -> fast half-size RAW then tiled render
                     val previewBmp = SpektraNativeBridge.nativeDecodeRawPreview(state.sourceRawPath, exportMaxEdgeOverride)
                     if (previewBmp != null) {
                         try {
-                            SpektraNativeBridge.nativeRenderBitmapFullTiled(previewBmp, paramsJson, p.displayToneCalibrate)
+                            SpektraNativeBridge.nativeRenderBitmapFullTiled(previewBmp, paramsJson, p.displayToneCalibrate, lGain, lGamma, tPrevP50, tPrevP98)
                         } finally {
                             previewBmp.recycle()
                         }
                     } else null
                 } else {
-                    // 100% full 36.4MP native RAW resolution via overlapped-band Vulkan tiling!
                     SpektraNativeBridge.nativeRenderRawFullTiled(
                         filePath = state.sourceRawPath,
                         useHeadroom = false,
@@ -3160,7 +3472,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         tempKelvin = p.rawTempKelvin.toDouble(),
                         tint = p.rawTint.toDouble(),
                         paramsJson = paramsJson,
-                        displayCalibrate = p.displayToneCalibrate
+                        displayCalibrate = p.displayToneCalibrate,
+                        lockedGain = lGain,
+                        lockedGamma = lGamma,
+                        targetPreviewP50 = tPrevP50,
+                        targetPreviewP98 = tPrevP98
                     )
                 }
                 _watermarkState.update {
@@ -3185,7 +3501,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(spektraStatusText = "81 波长全分辨率分带渲染中 (${targetBmp.width}×${targetBmp.height})...")
                 }
                 val outBmp = try {
-                    SpektraNativeBridge.nativeRenderBitmapFullTiled(targetBmp, paramsJson, p.displayToneCalibrate)
+                    SpektraNativeBridge.nativeRenderBitmapFullTiled(targetBmp, paramsJson, p.displayToneCalibrate, lGain, lGamma, tPrevP50, tPrevP98)
                 } finally {
                     if (targetBmp !== baseBmp) targetBmp.recycle()
                     _watermarkState.update {
@@ -3264,7 +3580,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         state: WatermarkEditorState,
         isExport: Boolean,
         overrideSourceBitmap: Bitmap? = null,
-        exportMaxEdgeOverride: Int? = null
+        exportMaxEdgeOverride: Int? = null,
+        lockedCalSnap: FloatArray? = null
     ): Pair<Bitmap, Bitmap?>? {
         val src = overrideSourceBitmap ?: state.sourceBitmap
         if (src == null && !state.isRawSource) return null
@@ -3292,7 +3609,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else 1600
 
             val baseGraded: Bitmap = if (state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM) {
-                val spektraBmp = renderSpektraStage(state, isExport, overrideSourceBitmap, exportMaxEdgeOverride)
+                val spektraBmp = renderSpektraStage(state, isExport, overrideSourceBitmap, exportMaxEdgeOverride, lockedCalSnap)
                 if (spektraBmp != null) spektraBmp else (src ?: return null)
             } else {
                 val nonNullSrc = src ?: return null
@@ -3322,9 +3639,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // Couple Darkroom chemistry finishing (Wratten 85B Daylight Filter + Push/Pull contrast shaping) identically in preview & export!
+        val effectivePostTone = if (state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM) {
+            val spkP = state.spektraParams
+            val need85b = spkP.tungsten85bActive
+            val pushF = spkP.pushPullStops.coerceIn(-1, 2).toFloat()
+            if (need85b || pushF != 0f) {
+                state.postTone.copy(
+                    temperature = (state.postTone.temperature + if (need85b) 0.56f else 0f).coerceIn(-1f, 1f),
+                    tint = (state.postTone.tint + if (need85b) 0.08f else 0f).coerceIn(-1f, 1f),
+                    contrast = (state.postTone.contrast + pushF * 0.14f).coerceIn(-1f, 1f),
+                    blacks = (state.postTone.blacks - if (pushF > 0f) pushF * 0.08f else 0f).coerceIn(-1f, 1f)
+                )
+            } else state.postTone
+        } else state.postTone
+
         val toned = PostDarkroomAdjuster.apply(
             source = cropped,
-            tone = state.postTone,
+            tone = effectivePostTone,
             showVintageDate = state.config.showVintageDateImprint,
             dateStringRaw = state.config.dateTime
         )
@@ -3386,6 +3718,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val histTarget = _watermarkState.value.gradedNoWatermarkBitmap ?: newPreview
             if (histTarget != null && _showStudioHistogram.value) {
                 computeStudioHistogram(histTarget)
+            }
+            if (histTarget != null && _watermarkState.value.showClippingWarning) {
+                val clipBmp = PostDarkroomAdjuster.renderClippingOverlay(histTarget)
+                _watermarkState.update { st -> if (st.showClippingWarning) st.copy(clippingPreviewBitmap = clipBmp) else st }
             }
         }
     }
@@ -3610,18 +3946,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     fun exportWatermarkedPhoto() {
-        val state = _watermarkState.value
-        if (state.sourceBitmap == null && !state.isRawSource) { showToast("请先选择一张照片或 RAW"); return }
-        if (state.isSaving) return
+        val initialState = _watermarkState.value
+        if (initialState.sourceBitmap == null && !initialState.isRawSource) { showToast("请先选择一张照片或 RAW"); return }
+        if (initialState.isSaving) return
         viewModelScope.launch {
             _watermarkState.update { it.copy(isSaving = true, fullscreenHighResBitmap = null) }
-            // Free preview Vulkan session & intermediate caches before 36.4MP full-res export to maximize RAM headroom!
-            releaseSpektraSession()
             var pulledFullBmp: Bitmap? = null
             var finalBitmap: Bitmap? = null
+            var activeState = initialState
             try {
-                val camPhoto = state.sourceCameraPhoto
-                if (camPhoto != null && !state.isRawSource && !camPhoto.isRaw && state.config.highQualityExport && _cameraInfo.value.connected && !_isMockMode.value) {
+                // If 14-bit RAW is finishing background upgrade, wait for it so export outputs true 36.4MP 14-bit RAW!
+                val bgJob = backgroundRawUpgradeJob
+                if (activeState.pendingRawPhoto != null && bgJob != null && bgJob.isActive) {
+                    showToast("正在等待后台 14-bit 真 RAW 传输完成以输出全分辨率成片...")
+                    bgJob.join()
+                    // Give upgraded preview a brief pass so previewCalSnap matches the real RAW
+                    watermarkRenderJob?.join()
+                    activeState = _watermarkState.value
+                }
+
+                // Capture preview's exact DisplayToneCal & rendered percentiles BEFORE releasing Vulkan preview session!
+                val previewCalSnap: FloatArray? = if (
+                    activeState.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM &&
+                    spektraSessionHandle != 0L &&
+                    SpektraNativeBridge.isNativeLibraryLoaded
+                ) {
+                    withContext(Dispatchers.IO) { SpektraNativeBridge.nativeGetSessionDisplayCal(spektraSessionHandle) }
+                } else null
+
+                releaseSpektraSession()
+
+                val camPhoto = activeState.sourceCameraPhoto
+                if (camPhoto != null && !activeState.isRawSource && !camPhoto.isRaw && activeState.config.highQualityExport && _cameraInfo.value.connected && !_isMockMode.value) {
                     showToast("正在从 K-1 拉取原图以保持 100% 原始分辨率...")
                     enterExclusiveTransferMode()
                     val fullBytes = try {
@@ -3636,11 +3992,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 var downgradedByOom = false
                 val pair = try {
-                    renderFullPipeline(state, isExport = true, overrideSourceBitmap = pulledFullBmp)
+                    renderFullPipeline(activeState, isExport = true, overrideSourceBitmap = pulledFullBmp, lockedCalSnap = previewCalSnap)
                 } catch (_: OutOfMemoryError) {
                     System.gc()
                     downgradedByOom = true
-                    renderFullPipeline(state, isExport = true, overrideSourceBitmap = pulledFullBmp, exportMaxEdgeOverride = 4096)
+                    renderFullPipeline(activeState, isExport = true, overrideSourceBitmap = pulledFullBmp, exportMaxEdgeOverride = 4096, lockedCalSnap = previewCalSnap)
                 }
 
                 val exportBmp = pair?.first
@@ -3658,23 +4014,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val outW = exportBmp.width
                 val outH = exportBmp.height
-                val baseName = state.sourceFileName.substringBeforeLast('.')
-                val tag = if (state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM) {
-                    state.spektraParams.filmStockId
-                } else if (state.config.watermarkEnabled) {
-                    state.config.style.name.lowercase()
+                val baseName = activeState.sourceFileName.substringBeforeLast('.')
+                val tag = if (activeState.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM) {
+                    activeState.spektraParams.filmStockId
+                } else if (activeState.config.watermarkEnabled) {
+                    activeState.config.style.name.lowercase()
                 } else "edit"
                 val outName = "${baseName}_PENTAX_${tag}.jpg"
-                val exifToWrite = buildExportExif(state.config)
+                val exifToWrite = buildExportExif(activeState.config)
                 val result = withContext(Dispatchers.IO) {
                     MediaStoreSaver.saveBitmapAsJpeg(
                         context = getApplication(),
                         bitmap = exportBmp,
                         fileName = outName,
-                        quality = if (state.config.highQualityExport) 97 else 90,
+                        quality = if (activeState.config.highQualityExport) 97 else 90,
                         exifToEmbed = exifToWrite,
-                        artist = state.config.signature,
-                        copyright = state.config.copyrightNotice
+                        artist = activeState.config.signature,
+                        copyright = activeState.config.copyrightNotice
                     )
                 }
                 result.onSuccess { path ->
@@ -3691,10 +4047,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 val pBmp = pulledFullBmp
                 val fBmp = finalBitmap
-                if (pBmp != null && pBmp !== fBmp && pBmp !== state.sourceBitmap && !pBmp.isRecycled) {
+                if (pBmp != null && pBmp !== fBmp && pBmp !== activeState.sourceBitmap && !pBmp.isRecycled) {
                     pBmp.recycle()
                 }
-                if (fBmp != null && fBmp !== state.sourceBitmap && !fBmp.isRecycled) {
+                if (fBmp != null && fBmp !== activeState.sourceBitmap && !fBmp.isRecycled) {
                     fBmp.recycle()
                 }
                 _watermarkState.update { it.copy(isSaving = false) }
@@ -3710,7 +4066,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _watermarkState.update { it.copy(isSharing = true) }
             var finalBitmap: Bitmap? = null
             try {
-                val pair = renderFullPipeline(state, isExport = true, exportMaxEdgeOverride = 2400)
+                val snap = if (state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM && spektraSessionHandle != 0L && SpektraNativeBridge.isNativeLibraryLoaded) withContext(Dispatchers.IO) { SpektraNativeBridge.nativeGetSessionDisplayCal(spektraSessionHandle) } else null
+                val pair = renderFullPipeline(state, isExport = true, exportMaxEdgeOverride = 2400, lockedCalSnap = snap)
                 val shareBmp = pair?.first
                 finalBitmap = shareBmp
                 if (shareBmp == null) {

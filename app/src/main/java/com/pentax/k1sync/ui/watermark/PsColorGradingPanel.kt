@@ -65,6 +65,7 @@ import com.pentax.k1sync.ui.theme.ObsidianBg
 import com.pentax.k1sync.ui.theme.PentaxGreen
 import com.pentax.k1sync.ui.theme.SubtleDivider
 import com.pentax.k1sync.ui.theme.WarmAmber
+import com.pentax.k1sync.viewmodel.ColorGradeMode
 import com.pentax.k1sync.viewmodel.MainViewModel
 import com.pentax.k1sync.viewmodel.WatermarkEditorState
 import kotlin.math.abs
@@ -72,21 +73,23 @@ import kotlin.math.abs
 private enum class PsSubTab(val label: String) {
     BASIC("预设/基础"),
     CURVE("色调曲线"),
-    BALANCE("三区/混色"),
+    BALANCE("色彩平衡"),
     HSL_POLISH("HSL/质感")
 }
 
 @Composable
 internal fun PsColorGradingPanel(
     state: WatermarkEditorState,
-    viewModel: MainViewModel
+    viewModel: MainViewModel,
+    onJumpToDarkroom: () -> Unit = {}
 ) {
     val pt = state.postTone
     var activeSubTab by remember { mutableStateOf(PsSubTab.BASIC) }
     var activeCbZone by remember { mutableStateOf(ColorBalanceZone.SHADOWS) }
     var activeCurveChannel by remember { mutableStateOf(CurveChannel.LUMA) }
+    var showBlendLayerAdvanced by remember { mutableStateOf(false) }
 
-    val basicModified = pt.hasWhiteBalance || pt.hasToneAdjust || abs(pt.dehaze) >= 0.01f || abs(pt.vibrance) >= 0.01f || abs(pt.saturation) >= 0.01f
+    val basicModified = pt.hasWhiteBalance || pt.hasToneAdjust || abs(pt.dehaze) >= 0.01f || pt.colorDensity >= 0.01f || abs(pt.vibrance) >= 0.01f || abs(pt.saturation) >= 0.01f
     val curveModified = pt.hasToneCurve
     val balanceModified = pt.hasColorBalance || pt.hasBlendLayer
     val hslModified = pt.hasHslAdjust || abs(pt.clarity) >= 0.01f || pt.sharpen >= 0.01f || abs(pt.vignette) >= 0.01f
@@ -195,13 +198,39 @@ internal fun PsColorGradingPanel(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("通用白平衡（JPG / 暗房全格式生效）", color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("白平衡微调", color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         if (pt.hasWhiteBalance) {
                             Text(
                                 "归零白平衡",
                                 color = PentaxGreen,
                                 fontSize = 11.sp,
                                 modifier = Modifier.clickable { viewModel.updatePostTone { it.copy(temperature = 0f, tint = 0f) } }
+                            )
+                        }
+                    }
+                    if (state.isRawSource && state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(WarmAmber.copy(alpha = 0.12f))
+                                .border(0.5.dp, WarmAmber.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "当前为 14-bit RAW，建议优先在暗房解码层定色温",
+                                color = WarmAmber,
+                                fontSize = 10.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "去调色温 ▸",
+                                color = PentaxGreen,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable { onJumpToDarkroom() }
                             )
                         }
                     }
@@ -213,12 +242,18 @@ internal fun PsColorGradingPanel(
                     }
 
                     HorizontalDivider(thickness = 0.5.dp, color = SubtleDivider)
-                    Text("光影塑形 · 去雾 · 自然饱和度", color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("光影塑形 · 色彩密度 · 饱和度", color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     DarkroomSliderCard("高光 (Highlights)", "${"%+.0f".format(pt.highlights * 100f)}", pt.highlights, -1f..1f) { v ->
                         viewModel.updatePostTone { it.copy(highlights = v) }
                     }
                     DarkroomSliderCard("阴影 (Shadows)", "${"%+.0f".format(pt.shadows * 100f)}", pt.shadows, -1f..1f) { v ->
                         viewModel.updatePostTone { it.copy(shadows = v) }
+                    }
+                    DarkroomSliderCard("白场 (Whites · 决定画面通透上限)", "${"%+.0f".format(pt.whites * 100f)}", pt.whites, -1f..1f) { v ->
+                        viewModel.updatePostTone { it.copy(whites = v) }
+                    }
+                    DarkroomSliderCard("黑场 (Blacks · 压黑立体 ↔ 胶片退灰)", "${"%+.0f".format(pt.blacks * 100f)}", pt.blacks, -1f..1f) { v ->
+                        viewModel.updatePostTone { it.copy(blacks = v) }
                     }
                     DarkroomSliderCard("对比度 (Contrast)", "${"%+.0f".format(pt.contrast * 100f)}", pt.contrast, -1f..1f) { v ->
                         viewModel.updatePostTone { it.copy(contrast = v) }
@@ -226,8 +261,8 @@ internal fun PsColorGradingPanel(
                     DarkroomSliderCard("去雾 · 柔雾 ↔ 通透去霾 (Dehaze)", "${"%+.0f".format(pt.dehaze * 100f)}", pt.dehaze, -1f..1f) { v ->
                         viewModel.updatePostTone { it.copy(dehaze = v) }
                     }
-                    DarkroomSliderCard("自然饱和度 (PS Vibrance · 保护肤色)", "${"%+.0f".format(pt.vibrance * 100f)}", pt.vibrance, -1f..1f) { v ->
-                        viewModel.updatePostTone { it.copy(vibrance = v) }
+                    DarkroomSliderCard("胶片色彩密度 (减色沉稳油润 · 保护肤色)", "${(pt.colorDensity * 100f).toInt()}%", pt.colorDensity, 0f..1f) { v ->
+                        viewModel.updatePostTone { it.copy(colorDensity = v) }
                     }
                     DarkroomSliderCard("全局饱和度 (Saturation)", "${"%+.0f".format(pt.saturation * 100f)}", pt.saturation, -1f..1f) { v ->
                         viewModel.updatePostTone { it.copy(saturation = v) }
@@ -421,76 +456,144 @@ internal fun PsColorGradingPanel(
                     }
 
                     HorizontalDivider(thickness = 0.5.dp, color = SubtleDivider)
-                    Text("PS 混合模式调色层（柔光 / 颜色 / 叠加 / 滤色）", color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(PsBlendMode.entries) { mode ->
-                            val sel = pt.blendMode == mode
-                            Box(
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MatteCard)
+                            .border(
+                                0.5.dp,
+                                if (pt.hasBlendLayer) WarmAmber.copy(alpha = 0.55f) else HairlineBorder,
+                                RoundedCornerShape(12.dp)
+                            )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showBlendLayerAdvanced = !showBlendLayerAdvanced }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "高级混色层（柔光 / 颜色 / 叠加 / 滤色）",
+                                    color = InkPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "常规分色用上方三区平衡即可 · 此层用于叠加风格色罩",
+                                    color = InkSecondary,
+                                    fontSize = 10.sp
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (pt.hasBlendLayer) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(WarmAmber.copy(alpha = 0.20f))
+                                            .clickable { viewModel.updatePostTone { it.copy(blendMode = PsBlendMode.NONE, blendOpacity = 0f) } }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "${pt.blendMode.label} ${(pt.blendOpacity * 100f).toInt()}% ×",
+                                            color = WarmAmber,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (showBlendLayerAdvanced) "收起 ▴" else "展开 ▾",
+                                    color = PentaxGreen,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        if (showBlendLayerAdvanced) {
+                            HorizontalDivider(thickness = 0.5.dp, color = SubtleDivider)
+                            Column(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (sel) WarmAmber.copy(alpha = 0.22f) else MatteCard)
-                                    .border(0.6.dp, if (sel) WarmAmber else HairlineBorder, RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        viewModel.updatePostTone {
-                                            val nextOp = if (mode != PsBlendMode.NONE && it.blendOpacity < 0.02f) 0.18f else if (mode == PsBlendMode.NONE) 0f else it.blendOpacity
-                                            it.copy(blendMode = mode, blendOpacity = nextOp)
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(9.dp)
+                            ) {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(PsBlendMode.entries) { mode ->
+                                        val sel = pt.blendMode == mode
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (sel) WarmAmber.copy(alpha = 0.22f) else ObsidianBg)
+                                                .border(0.6.dp, if (sel) WarmAmber else HairlineBorder, RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    viewModel.updatePostTone {
+                                                        val nextOp = if (mode != PsBlendMode.NONE && it.blendOpacity < 0.02f) 0.18f else if (mode == PsBlendMode.NONE) 0f else it.blendOpacity
+                                                        it.copy(blendMode = mode, blendOpacity = nextOp)
+                                                    }
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Text(mode.label, color = if (sel) WarmAmber else InkPrimary, fontSize = 11.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
                                         }
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text(mode.label, color = if (sel) WarmAmber else InkPrimary, fontSize = 11.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
-                            }
-                        }
-                    }
+                                }
 
-                    if (pt.blendMode != PsBlendMode.NONE) {
-                        Text(pt.blendMode.desc, color = InkSecondary, fontSize = 10.sp)
+                                if (pt.blendMode != PsBlendMode.NONE) {
+                                    Text(pt.blendMode.desc, color = InkSecondary, fontSize = 10.sp)
 
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            PsBlendRange.entries.forEach { rng ->
-                                val sel = pt.blendRange == rng
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(if (sel) PentaxGreen.copy(alpha = 0.18f) else ObsidianBg)
-                                        .border(0.5.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(7.dp))
-                                        .clickable { viewModel.updatePostTone { it.copy(blendRange = rng) } }
-                                        .padding(vertical = 5.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(rng.label, color = if (sel) PentaxGreen else InkSecondary, fontSize = 9.sp, maxLines = 1)
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        PsBlendRange.entries.forEach { rng ->
+                                            val sel = pt.blendRange == rng
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .background(if (sel) PentaxGreen.copy(alpha = 0.18f) else ObsidianBg)
+                                                    .border(0.5.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(7.dp))
+                                                    .clickable { viewModel.updatePostTone { it.copy(blendRange = rng) } }
+                                                    .padding(vertical = 5.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(rng.label, color = if (sel) PentaxGreen else InkSecondary, fontSize = 9.sp, maxLines = 1)
+                                            }
+                                        }
+                                    }
+
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        items(PS_BLEND_SWATCHES) { sw ->
+                                            val sel = abs(pt.blendHueDeg - sw.hueDeg) < 8f
+                                            Row(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(if (sel) Color(sw.argbHex).copy(alpha = 0.25f) else ObsidianBg)
+                                                    .border(0.6.dp, if (sel) Color(sw.argbHex) else HairlineBorder, RoundedCornerShape(8.dp))
+                                                    .clickable { viewModel.updatePostTone { it.copy(blendHueDeg = sw.hueDeg) } }
+                                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(Color(sw.argbHex)))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(sw.label, color = InkPrimary, fontSize = 10.sp)
+                                            }
+                                        }
+                                    }
+
+                                    DarkroomSliderCard("混合色相 (Hue)", "${pt.blendHueDeg.toInt()}°", pt.blendHueDeg, 0f..360f, defaultValue = 198f) { v ->
+                                        viewModel.updatePostTone { it.copy(blendHueDeg = v) }
+                                    }
+                                    DarkroomSliderCard("混合不透明度 (Opacity)", "${(pt.blendOpacity * 100f).toInt()}%", pt.blendOpacity, 0f..0.85f) { v ->
+                                        viewModel.updatePostTone { it.copy(blendOpacity = v) }
+                                    }
+                                    DarkroomSliderCard("色层纯度 (Chroma)", "${(pt.blendChroma * 100f).toInt()}%", pt.blendChroma, 0.15f..1.0f, defaultValue = 0.68f) { v ->
+                                        viewModel.updatePostTone { it.copy(blendChroma = v) }
+                                    }
                                 }
                             }
-                        }
-
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(PS_BLEND_SWATCHES) { sw ->
-                                val sel = abs(pt.blendHueDeg - sw.hueDeg) < 8f
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (sel) Color(sw.argbHex).copy(alpha = 0.25f) else MatteCard)
-                                        .border(0.6.dp, if (sel) Color(sw.argbHex) else HairlineBorder, RoundedCornerShape(8.dp))
-                                        .clickable { viewModel.updatePostTone { it.copy(blendHueDeg = sw.hueDeg) } }
-                                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(Color(sw.argbHex)))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(sw.label, color = InkPrimary, fontSize = 10.sp)
-                                }
-                            }
-                        }
-
-                        DarkroomSliderCard("混合色相 (Hue)", "${pt.blendHueDeg.toInt()}°", pt.blendHueDeg, 0f..360f, defaultValue = 198f) { v ->
-                            viewModel.updatePostTone { it.copy(blendHueDeg = v) }
-                        }
-                        DarkroomSliderCard("混合不透明度 (Opacity)", "${(pt.blendOpacity * 100f).toInt()}%", pt.blendOpacity, 0f..0.85f) { v ->
-                            viewModel.updatePostTone { it.copy(blendOpacity = v) }
-                        }
-                        DarkroomSliderCard("色层纯度 (Chroma)", "${(pt.blendChroma * 100f).toInt()}%", pt.blendChroma, 0.15f..1.0f, defaultValue = 0.68f) { v ->
-                            viewModel.updatePostTone { it.copy(blendChroma = v) }
                         }
                     }
                 }

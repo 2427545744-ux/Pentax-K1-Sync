@@ -110,6 +110,8 @@ data class SpektraDarkroomParams(
     val yFilterShift: Float = 0.0f,
     val glareActive: Boolean = false,
     val displayToneCalibrate: Boolean = true,
+    val pushPullStops: Int = 0,
+    val tungsten85bActive: Boolean = false,
     val glareAmount: Float = 1.0f,
     val cameraFilter: BwCameraFilter = BwCameraFilter.NONE,
     val diffusionFamily: DiffusionFilterFamily = DiffusionFilterFamily.OFF,
@@ -174,15 +176,21 @@ data class SpektraDarkroomParams(
         }
         obj.put("scan_film", scanFilm)
         obj.put("film_format_mm", filmFormat.widthMm.toDouble())
-        obj.put("exposure_compensation_ev", exposureCompEv.toDouble())
+        // Push/Pull chemistry coupling: pushing (+1/+2) extends development -> boosts contrast, DIR coupling, and grain;
+        // pulling (-1) shortens development -> softer contrast and finer grain.
+        val pushF = pushPullStops.coerceIn(-1, 2).toFloat()
+        val effExposureEv = (exposureCompEv + pushF * 0.30f).coerceIn(-5.0f, 5.0f)
+        val effDirAmount = (dirCouplersAmount * (1.0f + pushF * 0.14f)).coerceIn(0f, 1.6f)
+        val effGrainAmount = (grainAmount * (1.0f + pushF * 0.20f)).coerceIn(0.15f, 2.0f)
+        obj.put("exposure_compensation_ev", effExposureEv.toDouble())
         obj.put("auto_exposure", autoExposure)
         obj.put("camera_filter", cameraFilter.apiName)
         obj.put("dir_couplers_active", dirCouplersActive)
-        obj.put("dir_couplers_amount", dirCouplersAmount.coerceIn(0f, 1.6f).toDouble())
+        obj.put("dir_couplers_amount", effDirAmount.toDouble())
         obj.put("halation_active", halationActive)
         obj.put("halation_amount", halationAmount.toDouble())
         obj.put("grain_active", grainActive)
-        obj.put("grain_amount", grainAmount.toDouble())
+        obj.put("grain_amount", effGrainAmount.toDouble())
 
         obj.put("print_exposure", printBrightnessToWireExposure(printBrightnessEv))
         if (cFilterNeutral != null) obj.put("c_filter_neutral", cFilterNeutral.toDouble())
@@ -262,6 +270,8 @@ data class SpektraDarkroomParams(
             leakSeed == other.leakSeed &&
             sceneLatitudeActive == other.sceneLatitudeActive &&
             sceneLatitudeDeltaJson == other.sceneLatitudeDeltaJson &&
+            pushPullStops == other.pushPullStops &&
+            tungsten85bActive == other.tungsten85bActive &&
             rawCustomWb == other.rawCustomWb &&
             rawTempKelvin == other.rawTempKelvin &&
             rawTint == other.rawTint

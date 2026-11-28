@@ -16,8 +16,8 @@ android {
         applicationId = "com.pentax.k1sync"
         minSdk = 28
         targetSdk = 35
-        versionCode = 32
-        versionName = "7.6.3"
+        versionCode = 34
+        versionName = "7.8.0"
 
         vectorDrawables {
             useSupportLibrary = true

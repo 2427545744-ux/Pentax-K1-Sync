@@ -76,11 +76,14 @@ data class PostToneConfig(
     val temperature: Float = 0f,    // -1f (Cool Blue) .. +1f (Warm Amber)
     val tint: Float = 0f,           // -1f (Green) .. +1f (Magenta)
 
-    // 1. Base Tone, Dehaze & Exposure Shaping
+    // 1. Base Tone, Whites/Blacks Zone Anchoring, Dehaze & Subtractive Film Color Density
     val highlights: Float = 0f,
     val shadows: Float = 0f,
+    val whites: Float = 0f,         // -1f .. +1f (Zone IX-X white point)
+    val blacks: Float = 0f,         // -1f .. +1f (Zone 0-II black anchor / matte lift)
     val contrast: Float = 0f,
     val dehaze: Float = 0f,         // -1f (Dreamy Mist) .. +1f (Crisp Dehaze)
+    val colorDensity: Float = 0f,   // 0f .. 1f (Subtractive film dye density: richer hues deepen naturally!)
     val vibrance: Float = 0f,
     val saturation: Float = 0f,
 
@@ -126,7 +129,8 @@ data class PostToneConfig(
         get() = abs(temperature) >= 0.01f || abs(tint) >= 0.01f
 
     val hasToneAdjust: Boolean
-        get() = abs(highlights) >= 0.01f || abs(shadows) >= 0.01f || abs(contrast) >= 0.01f
+        get() = abs(highlights) >= 0.01f || abs(shadows) >= 0.01f ||
+            abs(whites) >= 0.01f || abs(blacks) >= 0.01f || abs(contrast) >= 0.01f
 
     val hasToneCurve: Boolean
         get() = !isLinearCurve(lumaCurve) || !isLinearCurve(redCurve) || !isLinearCurve(greenCurve) || !isLinearCurve(blueCurve)
@@ -412,6 +416,74 @@ enum class PsGradePreset(
             skinLuminance = 0.26f,
             skinSaturation = -0.10f
         )
+    ),
+    PENTAX_EMERALD(
+        "宾得雅翠", "厚重翠绿 · 通透天蓝", 0xFF1F9D55, 0xFF2B6CB0,
+        PostToneConfig(
+            highlights = -0.12f,
+            whites = 0.14f,
+            blacks = -0.12f,
+            contrast = 0.10f,
+            colorDensity = 0.42f,
+            vibrance = 0.12f,
+            shadowCyanRed = -0.08f,
+            shadowYellowBlue = 0.10f,
+            greenHue = 0.22f,
+            greenSaturation = 0.14f,
+            blueHue = 0.12f,
+            blueLuminance = -0.14f,
+            clarity = 0.12f
+        )
+    ),
+    LEICA_RICH(
+        "油润德味", "扎实黑场 · 高密度立体感", 0xFF2C2A29, 0xFFC88B4A,
+        PostToneConfig(
+            highlights = -0.10f,
+            whites = 0.12f,
+            blacks = -0.22f,
+            contrast = 0.18f,
+            colorDensity = 0.55f,
+            midCyanRed = 0.08f,
+            midYellowBlue = -0.10f,
+            highYellowBlue = -0.08f,
+            clarity = 0.16f,
+            vignette = -0.24f
+        )
+    ),
+    NORDIC_PINE(
+        "冷杉森系", "邻近低饱和 · 静谧松青", 0xFF355C52, 0xFF9EB4B8,
+        PostToneConfig(
+            temperature = -0.12f,
+            highlights = -0.16f,
+            shadows = 0.14f,
+            blacks = 0.14f,
+            contrast = -0.06f,
+            colorDensity = 0.30f,
+            saturation = -0.16f,
+            shadowCyanRed = -0.16f,
+            shadowMagentaGreen = 0.10f,
+            greenHue = 0.42f,
+            greenSaturation = -0.18f,
+            blueHue = -0.20f
+        )
+    ),
+    GOLDEN_HOUR(
+        "落日余晖", "冷暖互补 · 暖金肤色", 0xFFE69138, 0xFF5A5278,
+        PostToneConfig(
+            temperature = 0.20f,
+            tint = 0.06f,
+            highlights = -0.14f,
+            shadows = 0.16f,
+            whites = 0.10f,
+            colorDensity = 0.32f,
+            vibrance = 0.14f,
+            shadowCyanRed = -0.10f,
+            shadowYellowBlue = 0.18f,
+            highCyanRed = 0.18f,
+            highYellowBlue = -0.22f,
+            skinLuminance = 0.12f,
+            vignette = -0.16f
+        )
     )
 }
 
@@ -581,7 +653,11 @@ object PostDarkroomAdjuster {
 
             val hi = tone.highlights.coerceIn(-1f, 1f)
             val sh = tone.shadows.coerceIn(-1f, 1f)
+            val wht = tone.whites.coerceIn(-1f, 1f)
+            val blk = tone.blacks.coerceIn(-1f, 1f)
             val ct = tone.contrast.coerceIn(-1f, 1f)
+            val densityVal = tone.colorDensity.coerceIn(0f, 1f)
+            val doDensity = densityVal >= 0.01f
             val vib = tone.vibrance.coerceIn(-1f, 1f)
             val satMult = (1f + tone.saturation.coerceIn(-1f, 1f) * 0.75f).coerceAtLeast(0f)
 
@@ -631,6 +707,14 @@ object PostDarkroomAdjuster {
                 if (abs(hi) >= 0.01f) {
                     val mask = v.pow(2.4f)
                     v += hi * 0.30f * mask * (1.15f - 0.15f * v)
+                }
+                if (abs(blk) >= 0.01f) {
+                    val wBlk = (1f - (v / 0.55f).coerceIn(0f, 1f)).pow(2.2f)
+                    v += blk * 0.14f * wBlk
+                }
+                if (abs(wht) >= 0.01f) {
+                    val wWht = (((v - 0.45f) / 0.55f).coerceIn(0f, 1f)).pow(2.0f)
+                    v += wht * 0.16f * wWht
                 }
                 v = v.coerceIn(0f, 1f)
                 if (abs(ct) >= 0.01f) {
@@ -776,6 +860,26 @@ object PostDarkroomAdjuster {
                         r = (r * invA + mr * effAlpha).coerceIn(0f, 1f)
                         g = (g * invA + mg * effAlpha).coerceIn(0f, 1f)
                         b = (b * invA + mb * effAlpha).coerceIn(0f, 1f)
+                    }
+                }
+
+                if (doDensity) {
+                    val maxD = max(r, max(g, b))
+                    val minD = min(r, min(g, b))
+                    val satD = if (maxD > 0.005f) (maxD - minD) / maxD else 0f
+                    if (satD >= 0.08f) {
+                        val skinProtD = if (r > g && g > b && (r - b) > 0.04f) {
+                            val ratio = ((g - b) / (r - b)).coerceIn(0f, 1f)
+                            (1f - abs(ratio - 0.42f) * 2.1f).coerceIn(0f, 1f)
+                        } else 0f
+                        val lumaD = 0.299f * r + 0.587f * g + 0.114f * b
+                        val lumaGate = (4f * lumaD * (1f - lumaD)).coerceIn(0f, 1f)
+                        val effSat = satD.pow(1.45f)
+                        val darken = 1f - densityVal * 0.28f * effSat * (1f - 0.80f * skinProtD) * (0.35f + 0.65f * lumaGate)
+                        val satBoost = 1f + densityVal * 0.22f * (1f - 0.65f * skinProtD) * (1f - 0.40f * satD)
+                        r = ((lumaD + (r - lumaD) * satBoost) * darken).coerceIn(0f, 1f)
+                        g = ((lumaD + (g - lumaD) * satBoost) * darken).coerceIn(0f, 1f)
+                        b = ((lumaD + (b - lumaD) * satBoost) * darken).coerceIn(0f, 1f)
                     }
                 }
 
@@ -967,9 +1071,10 @@ object PostDarkroomAdjuster {
             val lowLumaSnap: FloatArray? = lowLuma
             val lwSnap = lw
 
-            // Allocate reusable 256-row (+2 halo for 3x3 Sharpen) strip buffers (~7.5MB IntArray + ~7.5MB FloatArray!)
+            // Resolution-consistent sharpen sampling step (1px @ 1600px preview -> 2-3px @ 36.4MP export for WYSIWYG!)
+            val sharpStep = if (doSharpen) (max(w, h) / 1600).coerceIn(1, 3) else 1
             val stripCoreRows = 256.coerceAtMost(h.coerceAtLeast(1))
-            val haloPad = if (doSharpen) 1 else 0
+            val haloPad = if (doSharpen) sharpStep else 0
             val maxBufRows = (stripCoreRows + haloPad * 2).coerceAtMost(h)
             val stripPixels = IntArray(w * maxBufRows)
             val stripLuma = if (doClarity || doSharpen) FloatArray(w * maxBufRows) else null
@@ -1034,8 +1139,8 @@ object PostDarkroomAdjuster {
                         for (ly in ly0 until ly1) {
                             val gy = hy0 + ly
                             val row = ly * w
-                            val rowUp = (ly - 1).coerceAtLeast(0) * w
-                            val rowDn = (ly + 1).coerceAtMost(bufH - 1) * w
+                            val rowUp = (ly - sharpStep).coerceAtLeast(0) * w
+                            val rowDn = (ly + sharpStep).coerceAtMost(bufH - 1) * w
                             val fy = if (doClarity) (gy.toFloat() / (h - 1).coerceAtLeast(1)) * lhM1 else 0f
                             val sy0 = fy.toInt().coerceIn(0, lhM1)
                             val sy1 = (sy0 + 1).coerceAtMost(lhM1)
@@ -1067,8 +1172,8 @@ object PostDarkroomAdjuster {
                                         deltaL += (lCenter - blurL) * clarifyGain * midWeight
                                     }
                                     if (doSharpen) {
-                                        val xm = (x - 1).coerceAtLeast(0)
-                                        val xp = (x + 1).coerceAtMost(w - 1)
+                                        val xm = (x - sharpStep).coerceAtLeast(0)
+                                        val xp = (x + sharpStep).coerceAtMost(w - 1)
                                         val localAvg = (
                                             lCenter * 4f +
                                                 (stripLuma[row + xm] + stripLuma[row + xp] + stripLuma[rowUp + x] + stripLuma[rowDn + x]) * 2f +
@@ -1148,6 +1253,38 @@ object PostDarkroomAdjuster {
 
         if (showVintageDate) {
             drawGlowingVintageDate(out, dateStringRaw)
+        }
+        out
+    }
+
+    /**
+     * Generates a lightweight preview overlay marking blown highlights (RGB >= 252 in crimson red)
+     * and crushed shadows (RGB <= 3 in cobalt blue) for Zone-System exposure & Whites/Blacks precision!
+     */
+    suspend fun renderClippingOverlay(source: Bitmap): Bitmap = withContext(Dispatchers.Default) {
+        val w = source.width
+        val h = source.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val stripRows = 256.coerceAtMost(h.coerceAtLeast(1))
+        val buf = IntArray(w * stripRows)
+        var y0 = 0
+        while (y0 < h) {
+            val curH = min(stripRows, h - y0)
+            val count = w * curH
+            source.getPixels(buf, 0, w, 0, y0, w, curH)
+            for (i in 0 until count) {
+                val px = buf[i]
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (r >= 252 && g >= 252 && b >= 252) {
+                    buf[i] = 0xFFFF2D55.toInt() // Blown highlight warning (crimson red)
+                } else if (r <= 3 && g <= 3 && b <= 3) {
+                    buf[i] = 0xFF0A84FF.toInt() // Crushed black warning (cobalt blue)
+                }
+            }
+            out.setPixels(buf, 0, w, 0, y0, w, curH)
+            y0 += curH
         }
         out
     }

@@ -32,7 +32,7 @@ std::string g_last_error;
 struct DisplayToneCal {
     float gain = 1.0f;
     float gamma = 1.0f;
-    bool active() const { return gain > 1.002f || gamma < 0.998f; }
+    bool active() const { return std::abs(gain - 1.0f) > 0.003f || std::abs(gamma - 1.0f) > 0.003f; }
 };
 
 struct SessionHolder {
@@ -47,6 +47,9 @@ struct SessionHolder {
     bool has_ref_stats = false;
     bool cal_valid = false;
     DisplayToneCal cached_cal{};
+    float last_preview_p50 = 0.0f;
+    float last_preview_p98 = 0.0f;
+    bool has_preview_stats = false;
 };
 
 std::string jstring_to_utf8(JNIEnv* env, jstring s) {
@@ -92,7 +95,7 @@ inline float soft_shoulder_f(float x) {
  */
 inline float eval_display_cal_luma(float l, const DisplayToneCal& cal) {
     if (l <= 1e-6f) return 0.0f;
-    const float base = (cal.gamma < 0.999f) ? std::pow(std::clamp(l, 0.0f, 1.0f), cal.gamma) : l;
+    const float base = (std::abs(cal.gamma - 1.0f) > 0.002f) ? std::pow(std::clamp(l, 0.0f, 1.0f), cal.gamma) : l;
     return std::clamp(soft_shoulder_f(base * cal.gain), 0.0f, 1.0f);
 }
 
@@ -212,6 +215,24 @@ DisplayToneCal solve_display_tone_cal(
     if (y98Base < targetP98) {
         cal.gain = std::clamp(targetP98 / std::max(0.15f, y98Base), 1.0f, 1.48f);
     }
+    return cal;
+}
+
+DisplayToneCal solve_exact_preview_match_cal(
+    float proxyP50, float proxyP98,
+    float previewP50, float previewP98
+) {
+    DisplayToneCal cal{};
+    if (proxyP98 <= 0.06f || previewP98 <= 0.06f) return cal;
+    const float rProxy = std::clamp(proxyP50 / std::max(0.05f, proxyP98), 0.04f, 0.94f);
+    const float rPrev  = std::clamp(previewP50 / std::max(0.05f, previewP98), 0.04f, 0.94f);
+    if (rProxy > 0.04f && rProxy < 0.94f && std::abs(rProxy - rPrev) > 0.008f) {
+        const float rawGamma = std::log(rPrev) / std::log(rProxy);
+        cal.gamma = std::clamp(rawGamma, 0.50f, 1.45f);
+    }
+    const float y98Base = std::pow(std::clamp(proxyP98, 0.05f, 1.0f), cal.gamma);
+    const float rawGain = previewP98 / std::max(0.08f, y98Base);
+    cal.gain = std::clamp(rawGain, 0.62f, 1.65f);
     return cal;
 }
 
@@ -400,7 +421,11 @@ jobject render_full_rgb_tiled(
     bool displayCalibrate,
     bool hasRefStats = false,
     float refP50 = 0.46f,
-    float refP98 = 0.94f
+    float refP98 = 0.94f,
+    float lockedGain = 0.0f,
+    float lockedGamma = 0.0f,
+    float targetPreviewP50 = 0.0f,
+    float targetPreviewP98 = 0.0f
 ) {
     if (!g_engine || !fullRgb || W == 0 || H == 0) {
         g_last_error = "暗房引擎或输入图像无效";
@@ -447,7 +472,10 @@ jobject render_full_rgb_tiled(
 
         const uint32_t stridePx = res.row_stride_px >= W ? res.row_stride_px : W;
         DisplayToneCal smallCal{};
-        if (displayCalibrate) {
+        if (lockedGain > 0.1f && lockedGamma > 0.1f) {
+            smallCal.gain = lockedGain;
+            smallCal.gamma = lockedGamma;
+        } else if (displayCalibrate) {
             float op50 = 0.45f, op98 = 0.92f;
             compute_rgba16_luma_stats(res.rgba16, W, H, stridePx, op50, op98);
             smallCal = solve_display_tone_cal(hasRefStats, refP50, refP98, op50, op98);
@@ -465,7 +493,13 @@ jobject render_full_rgb_tiled(
 
     DisplayToneCal globalCal{};
     const bool needAutoExp = baseParams.at("auto_exposure").as_bool(false);
-    if (needAutoExp || displayCalibrate) {
+    const bool hasLockedCal = (lockedGain > 0.1f && lockedGamma > 0.1f);
+    const bool hasPreviewTarget = (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
+    if (hasLockedCal && !needAutoExp) {
+        globalCal.gain = lockedGain;
+        globalCal.gamma = lockedGamma;
+    }
+    if (needAutoExp || (displayCalibrate && !hasLockedCal) || (needAutoExp && hasPreviewTarget)) {
         std::vector<float> calRgb;
         uint32_t calW = 0, calH = 0;
         downsample_rgb(fullRgb, W, H, 1024u, calRgb, calW, calH);
@@ -490,12 +524,35 @@ jobject render_full_rgb_tiled(
                             const double userEv = baseParams.at("exposure_compensation_ev").as_double(0.0);
                             baseParams.set("auto_exposure", spk::Json(false));
                             baseParams.set("exposure_compensation_ev", spk::Json(std::clamp(solvedEv + userEv, -8.0, 8.0)));
+                            char* setRep = nullptr;
+                            const std::string syncedJson = baseParams.dump();
+                            spk_set_params(calSess, syncedJson.c_str(), &setRep);
+                            if (setRep) spk_string_free(setRep);
                         }
                     }
                 }
                 if (solveReply) spk_string_free(solveReply);
             }
-            if (displayCalibrate) {
+            if (hasPreviewTarget && (displayCalibrate || needAutoExp)) {
+                spk_result proxyRes{};
+                if (spk_render(calSess, "live", &proxyRes) == SPK_OK && proxyRes.rgba16 && proxyRes.width > 0 && proxyRes.height > 0) {
+                    const uint32_t pStride = proxyRes.row_stride_px >= proxyRes.width ? proxyRes.row_stride_px : proxyRes.width;
+                    float op50 = 0.45f, op98 = 0.92f;
+                    compute_rgba16_luma_stats(proxyRes.rgba16, proxyRes.width, proxyRes.height, pStride, op50, op98);
+                    globalCal = solve_exact_preview_match_cal(op50, op98, targetPreviewP50, targetPreviewP98);
+                }
+                spk_result_free(&proxyRes);
+            } else if (hasLockedCal) {
+                globalCal.gain = lockedGain;
+                globalCal.gamma = lockedGamma;
+            } else if (displayCalibrate) {
+                spk::Json neutralParams = baseParams;
+                neutralParams.set("print_exposure", spk::Json(1.0));
+                if (!needAutoExp) neutralParams.set("exposure_compensation_ev", spk::Json(0.0));
+                char* nRep = nullptr;
+                const std::string nJson = neutralParams.dump();
+                spk_set_params(calSess, nJson.c_str(), &nRep);
+                if (nRep) spk_string_free(nRep);
                 spk_result proxyRes{};
                 if (spk_render(calSess, "live", &proxyRes) == SPK_OK && proxyRes.rgba16 && proxyRes.width > 0 && proxyRes.height > 0) {
                     const uint32_t pStride = proxyRes.row_stride_px >= proxyRes.width ? proxyRes.row_stride_px : proxyRes.width;
@@ -797,7 +854,8 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeOpenBitmap(
 
 JNIEXPORT jobject JNICALL
 Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
-    JNIEnv* env, jobject /*thiz*/, jobject jBitmap, jstring jParamsJson, jboolean displayCalibrate
+    JNIEnv* env, jobject /*thiz*/, jobject jBitmap, jstring jParamsJson, jboolean displayCalibrate,
+    jfloat lockedGain, jfloat lockedGamma, jfloat targetPreviewP50, jfloat targetPreviewP98
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     g_last_error.clear();
@@ -840,15 +898,22 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
             }
         }
         AndroidBitmap_unlockPixels(env, jBitmap);
-        return render_full_rgb_tiled(env, rgb.data(), W, H, false, paramsIn, displayCalibrate == JNI_TRUE, true, refP50, refP98);
+        return render_full_rgb_tiled(env, rgb.data(), W, H, false, paramsIn, displayCalibrate == JNI_TRUE, true, refP50, refP98, lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98);
     }
 
     spk::Json baseParams = build_open_params_obj(paramsIn, false);
     DisplayToneCal globalCal{};
     const bool needAutoExp = baseParams.at("auto_exposure").as_bool(false);
     const bool wantCal = (displayCalibrate == JNI_TRUE);
+    const bool hasLockedCal = (lockedGain > 0.1f && lockedGamma > 0.1f);
+    const bool hasPreviewTarget = (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
 
-    if (needAutoExp || wantCal) {
+    if (hasLockedCal && !needAutoExp) {
+        globalCal.gain = lockedGain;
+        globalCal.gamma = lockedGamma;
+    }
+
+    if (needAutoExp || (wantCal && !hasLockedCal) || (needAutoExp && hasPreviewTarget)) {
         const uint32_t longest = std::max(W, H);
         const double sc = (longest > 1024u) ? (1024.0 / double(longest)) : 1.0;
         const uint32_t calW = std::max(16u, static_cast<uint32_t>(std::lround(W * sc)));
@@ -884,12 +949,35 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
                             const double userEv = baseParams.at("exposure_compensation_ev").as_double(0.0);
                             baseParams.set("auto_exposure", spk::Json(false));
                             baseParams.set("exposure_compensation_ev", spk::Json(std::clamp(solvedEv + userEv, -8.0, 8.0)));
+                            char* setRep = nullptr;
+                            const std::string syncedJson = baseParams.dump();
+                            spk_set_params(calSess, syncedJson.c_str(), &setRep);
+                            if (setRep) spk_string_free(setRep);
                         }
                     }
                 }
                 if (solveReply) spk_string_free(solveReply);
             }
-            if (wantCal) {
+            if (hasPreviewTarget && (wantCal || needAutoExp)) {
+                spk_result proxyRes{};
+                if (spk_render(calSess, "live", &proxyRes) == SPK_OK && proxyRes.rgba16 && proxyRes.width > 0 && proxyRes.height > 0) {
+                    const uint32_t pStride = proxyRes.row_stride_px >= proxyRes.width ? proxyRes.row_stride_px : proxyRes.width;
+                    float op50 = 0.45f, op98 = 0.92f;
+                    compute_rgba16_luma_stats(proxyRes.rgba16, proxyRes.width, proxyRes.height, pStride, op50, op98);
+                    globalCal = solve_exact_preview_match_cal(op50, op98, targetPreviewP50, targetPreviewP98);
+                }
+                spk_result_free(&proxyRes);
+            } else if (hasLockedCal) {
+                globalCal.gain = lockedGain;
+                globalCal.gamma = lockedGamma;
+            } else if (wantCal) {
+                spk::Json neutralParams = baseParams;
+                neutralParams.set("print_exposure", spk::Json(1.0));
+                if (!needAutoExp) neutralParams.set("exposure_compensation_ev", spk::Json(0.0));
+                char* nRep = nullptr;
+                const std::string nJson = neutralParams.dump();
+                spk_set_params(calSess, nJson.c_str(), &nRep);
+                if (nRep) spk_string_free(nRep);
                 spk_result proxyRes{};
                 if (spk_render(calSess, "live", &proxyRes) == SPK_OK && proxyRes.rgba16 && proxyRes.width > 0 && proxyRes.height > 0) {
                     const uint32_t pStride = proxyRes.row_stride_px >= proxyRes.width ? proxyRes.row_stride_px : proxyRes.width;
@@ -1009,7 +1097,11 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
     jdouble tempKelvin,
     jdouble tint,
     jstring jParamsJson,
-    jboolean displayCalibrate
+    jboolean displayCalibrate,
+    jfloat lockedGain,
+    jfloat lockedGamma,
+    jfloat targetPreviewP50,
+    jfloat targetPreviewP98
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     g_last_error.clear();
@@ -1045,7 +1137,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
     if (displayCalibrate == JNI_TRUE) {
         compute_prophoto_linear_srgb_stats(decoded.rgb.data(), decoded.width, decoded.height, rawRefP50, rawRefP98);
     }
-    return render_full_rgb_tiled(env, decoded.rgb.data(), decoded.width, decoded.height, true, paramsIn, displayCalibrate == JNI_TRUE, true, rawRefP50, rawRefP98);
+    return render_full_rgb_tiled(env, decoded.rgb.data(), decoded.width, decoded.height, true, paramsIn, displayCalibrate == JNI_TRUE, true, rawRefP50, rawRefP98, lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98);
 }
 
 JNIEXPORT jstring JNICALL
@@ -1112,6 +1204,27 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeSceneLatitude(
     return env->NewStringUTF((std::string("OK|") + out).c_str());
 }
 
+JNIEXPORT jfloatArray JNICALL
+Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeGetSessionDisplayCal(
+    JNIEnv* env, jobject /*thiz*/, jlong handle
+) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    auto* holder = reinterpret_cast<SessionHolder*>(handle);
+    if (!holder) return nullptr;
+    jfloatArray arr = env->NewFloatArray(6);
+    if (!arr) return nullptr;
+    const jfloat vals[6] = {
+        holder->cal_valid ? holder->cached_cal.gain : 0.0f,
+        holder->cal_valid ? holder->cached_cal.gamma : 0.0f,
+        holder->cal_valid ? 1.0f : 0.0f,
+        holder->has_preview_stats ? holder->last_preview_p50 : 0.0f,
+        holder->has_preview_stats ? holder->last_preview_p98 : 0.0f,
+        holder->has_preview_stats ? 1.0f : 0.0f
+    };
+    env->SetFloatArrayRegion(arr, 0, 6, vals);
+    return arr;
+}
+
 JNIEXPORT jobject JNICALL
 Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderToBitmap(
     JNIEnv* env, jobject /*thiz*/, jlong handle, jstring jTier, jboolean reprintOnly, jboolean displayCalibrate, jboolean resetCal
@@ -1165,6 +1278,8 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderToBitmap(
         uint8_t* dstRow = dstBase + static_cast<size_t>(y) * info.stride;
         write_rgba16_row_to_argb8888(srcRow, dstRow, res.width, activeCal);
     }
+    compute_rgba8_luma_stats(dstBase, res.width, res.height, info.stride, holder->last_preview_p50, holder->last_preview_p98);
+    holder->has_preview_stats = true;
 
     AndroidBitmap_unlockPixels(env, outBmp);
     spk_result_free(&res);
