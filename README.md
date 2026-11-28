@@ -1,4 +1,4 @@
-# Pentax Lab v7.6.2
+# Pentax Lab v7.6.3
 
 专为 **PENTAX K-1（一代）** 打造的原生 Android 图传、无线遥控与 SpektraLab 81 波长物理暗房客户端（Kotlin + Jetpack Compose + C++20 JNI + Vulkan Compute + LibRaw 0.22.2）。
 

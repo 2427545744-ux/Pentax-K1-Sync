@@ -96,6 +96,22 @@ inline float eval_display_cal_luma(float l, const DisplayToneCal& cal) {
     return std::clamp(soft_shoulder_f(base * cal.gain), 0.0f, 1.0f);
 }
 
+void compute_hist_percentiles(const std::array<uint64_t, 256>& hist, uint64_t total, float& outP50, float& outP98) {
+    if (total == 0) { outP50 = 0.45f; outP98 = 0.92f; return; }
+    const uint64_t t50 = (total * 50ULL) / 100ULL;
+    const uint64_t t98 = (total * 98ULL) / 100ULL;
+    uint64_t acc = 0;
+    int b50 = 115, b98 = 235;
+    bool got50 = false, got98 = false;
+    for (int i = 0; i < 256; ++i) {
+        acc += hist[static_cast<size_t>(i)];
+        if (!got50 && acc >= t50) { b50 = i; got50 = true; }
+        if (!got98 && acc >= t98) { b98 = i; got98 = true; break; }
+    }
+    outP50 = static_cast<float>(b50) / 255.0f;
+    outP98 = static_cast<float>(b98) / 255.0f;
+}
+
 void compute_prophoto_linear_srgb_stats(
     const float* rgb, uint32_t w, uint32_t h,
     float& outP50, float& outP98
@@ -124,22 +140,6 @@ void compute_prophoto_linear_srgb_stats(
         }
     }
     compute_hist_percentiles(hist, total, outP50, outP98);
-}
-
-void compute_hist_percentiles(const std::array<uint64_t, 256>& hist, uint64_t total, float& outP50, float& outP98) {
-    if (total == 0) { outP50 = 0.45f; outP98 = 0.92f; return; }
-    const uint64_t t50 = (total * 50ULL) / 100ULL;
-    const uint64_t t98 = (total * 98ULL) / 100ULL;
-    uint64_t acc = 0;
-    int b50 = 115, b98 = 235;
-    bool got50 = false, got98 = false;
-    for (int i = 0; i < 256; ++i) {
-        acc += hist[static_cast<size_t>(i)];
-        if (!got50 && acc >= t50) { b50 = i; got50 = true; }
-        if (!got98 && acc >= t98) { b98 = i; got98 = true; break; }
-    }
-    outP50 = static_cast<float>(b50) / 255.0f;
-    outP98 = static_cast<float>(b98) / 255.0f;
 }
 
 void compute_rgba8_luma_stats(
