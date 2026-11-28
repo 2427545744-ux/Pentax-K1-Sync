@@ -59,9 +59,9 @@ object ApiDebugLogger {
 
     fun formatAllForCopy(): String {
         val list = _entries.value
-        if (list.isEmpty()) return "=== Pentax K-1 Sync Protocol Log (空) ==="
+        if (list.isEmpty()) return "=== Pentax Lab Protocol Log (空) ==="
         return buildString {
-            appendLine("=== Pentax Lab v7.6.0 Protocol Log (${list.size} entries) ===")
+            appendLine("=== Pentax Lab v7.6.2 Protocol Log (${list.size} entries) ===")
             list.forEach { e ->
                 val statusStr = if (e.statusCode > 0) "HTTP ${e.statusCode}" else "ERR"
                 appendLine("[${e.time}] ${e.method} ${e.path} -> $statusStr (${e.elapsedMs}ms) | ${e.detail}")

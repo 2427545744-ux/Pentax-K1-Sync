@@ -229,15 +229,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _undownloadedOnlyFilter = MutableStateFlow(false)
     val undownloadedOnlyFilter: StateFlow<Boolean> = _undownloadedOnlyFilter.asStateFlow()
 
-    private val _showRejectedFilter = MutableStateFlow(false)
-    val showRejectedFilter: StateFlow<Boolean> = _showRejectedFilter.asStateFlow()
-
-    private val _rejectedCount = MutableStateFlow(0)
-    val rejectedCount: StateFlow<Int> = _rejectedCount.asStateFlow()
-
-    private val _isDeletingPhotos = MutableStateFlow(false)
-    val isDeletingPhotos: StateFlow<Boolean> = _isDeletingPhotos.asStateFlow()
-
     private val _studioPickerPhotos = MutableStateFlow<List<CameraPhoto>>(emptyList())
     val studioPickerPhotos: StateFlow<List<CameraPhoto>> = _studioPickerPhotos.asStateFlow()
 
@@ -456,6 +447,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Fast pre-tone cropped cache so dragging PS Color Grading / Watermark sliders runs in ~20ms without re-running Vulkan!
     private var cachedPreToneKey: String = ""
     private var cachedPreToneBitmap: Bitmap? = null
+    private var cachedCroppedOrigKey: String = ""
+    private var cachedCroppedOrigBitmap: Bitmap? = null
 
     init {
         // Purge any leftover temporary RAW files from prior sessions (even after force-swipe kill)
@@ -797,128 +790,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         recomputeDisplayPhotos()
     }
 
-    fun toggleShowRejectedFilter() {
-        _showRejectedFilter.value = !_showRejectedFilter.value
-        _selectedPhotoIds.value = emptySet()
-        recomputeDisplayPhotos()
-    }
-
-    fun togglePhotoReject(photo: CameraPhoto, closeDetailIfEmpty: Boolean = false) {
-        val ids = buildList {
-            add(photo.uniqueId)
-            photo.companionRaw?.let { add(it.uniqueId) }
-        }
-        val nowRejected = repo.favoriteStore.toggleReject(ids)
-        fun matchPhoto(p: CameraPhoto): Boolean =
-            ids.contains(p.uniqueId) || (p.companionRaw != null && ids.contains(p.companionRaw.uniqueId))
-
-        _rawPhotos.update { list ->
-            list.map { p -> if (matchPhoto(p)) p.copy(isRejected = nowRejected) else p }
-        }
-        _detailPhotos.update { list ->
-            if (nowRejected && !_showRejectedFilter.value) list.filterNot { matchPhoto(it) }
-            else list.map { p -> if (matchPhoto(p)) p.copy(isRejected = nowRejected) else p }
-        }
-        _comparePhotos.update { pair ->
-            pair?.let { (a, b) ->
-                (if (matchPhoto(a)) a.copy(isRejected = nowRejected) else a) to
-                    (if (matchPhoto(b)) b.copy(isRejected = nowRejected) else b)
-            }
-        }
-        if (nowRejected) {
-            _selectedPhotoIds.update { it - ids.toSet() }
-        }
-        recomputeDisplayPhotos()
-        if (closeDetailIfEmpty && _detailPhotos.value.isEmpty()) {
-            closePhotoDetail()
-        }
-        showToast(if (nowRejected) "已标记废片并隐藏（可在图库「废片」栏恢复）" else "已取消废片标记，恢复至图库")
-    }
-
-    fun rejectSelectedPhotos() {
-        val ids = _selectedPhotoIds.value
-        val chosen = _displayPhotos.value.filter { ids.contains(it.uniqueId) }
-        if (chosen.isEmpty()) return
-        val allIds = mutableSetOf<String>()
-        chosen.forEach { p ->
-            allIds += p.uniqueId
-            p.companionRaw?.let { allIds += it.uniqueId }
-        }
-        val restoring = _showRejectedFilter.value
-        if (restoring) {
-            repo.favoriteStore.removeRejected(allIds)
-        } else {
-            repo.favoriteStore.addRejected(allIds)
-        }
-        _rawPhotos.update { list ->
-            list.map { p -> if (allIds.contains(p.uniqueId)) p.copy(isRejected = !restoring) else p }
-        }
-        _selectedPhotoIds.value = emptySet()
-        recomputeDisplayPhotos()
-        showToast(if (restoring) "已恢复 ${chosen.size} 张照片至正常图库" else "已将 ${chosen.size} 张标为废片并隐藏")
-    }
-
-    fun restoreAllRejectedPhotos() {
-        repo.favoriteStore.clearAllRejected()
-        _rawPhotos.update { list -> list.map { it.copy(isRejected = false) } }
-        _showRejectedFilter.value = false
-        recomputeDisplayPhotos()
-        showToast("已恢复全部已标废的照片")
-    }
-
-    fun deleteCameraPhotos(photos: List<CameraPhoto>, includeCompanionRaw: Boolean = true) {
-        if (photos.isEmpty() || _isDeletingPhotos.value) return
-        viewModelScope.launch {
-            _isDeletingPhotos.value = true
-            var deletedCount = 0
-            var firstError: String? = null
-            val removedIds = mutableSetOf<String>()
-            try {
-                for (photo in photos) {
-                    val targets = buildList {
-                        add(photo)
-                        if (includeCompanionRaw && photo.companionRaw != null) add(photo.companionRaw)
-                    }
-                    var anyDeletedForGroup = false
-                    for (t in targets) {
-                        val res = repo.deletePhoto(t)
-                        if (res.isSuccess) {
-                            removedIds += t.uniqueId
-                            anyDeletedForGroup = true
-                        } else if (firstError == null) {
-                            firstError = res.exceptionOrNull()?.localizedMessage ?: "删除失败"
-                        }
-                    }
-                    if (anyDeletedForGroup) deletedCount++
-                    if (deletedCount == 0 && firstError != null && firstError!!.contains("未开放")) break
-                }
-
-                if (removedIds.isNotEmpty()) {
-                    repo.favoriteStore.removeStarred(removedIds)
-                    repo.favoriteStore.removeRejected(removedIds)
-                    _rawPhotos.update { list -> list.filterNot { removedIds.contains(it.uniqueId) } }
-                    _detailPhotos.update { list ->
-                        list.filterNot { removedIds.contains(it.uniqueId) || (it.companionRaw != null && removedIds.contains(it.companionRaw.uniqueId)) }
-                    }
-                    _comparePhotos.update { pair ->
-                        if (pair != null && (removedIds.contains(pair.first.uniqueId) || removedIds.contains(pair.second.uniqueId))) null else pair
-                    }
-                    _selectedPhotoIds.update { it - removedIds }
-                    recomputeDisplayPhotos()
-                    if (_detailPhotos.value.isEmpty()) closePhotoDetail()
-                }
-
-                when {
-                    deletedCount == photos.size -> showToast("已从机身存储卡永久删除 $deletedCount 张照片")
-                    deletedCount > 0 -> showToast("已删除 $deletedCount/${photos.size} 张；部分失败：${firstError.orEmpty()}")
-                    else -> showToast(firstError ?: "机身删除失败")
-                }
-            } finally {
-                _isDeletingPhotos.value = false
-            }
-        }
-    }
-
     fun togglePhotoStar(photo: CameraPhoto) {
         val nowStarred = repo.favoriteStore.toggleStar(photo.uniqueId)
         val companionId = photo.companionRaw?.uniqueId
@@ -1065,7 +936,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     companionRaw = raw,
                     isDownloaded = jpg.isDownloaded || raw.isDownloaded,
                     isStarred = jpg.isStarred || raw.isStarred,
-                    isRejected = jpg.isRejected || raw.isRejected,
                     sortKey = maxOf(jpg.sortKey, raw.sortKey)
                 )
                 jpg != null -> jpg
@@ -1076,8 +946,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun recomputeDisplayPhotos() {
         val allSorted = _rawPhotos.value.sortedByDescending { it.sortKey }
-        val allPaired = buildPairedPhotoList(allSorted)
-        _studioPickerPhotos.value = allPaired.filter { !it.isRejected }
+        _studioPickerPhotos.value = buildPairedPhotoList(allSorted)
 
         val slotFilter = _activeSlot.value
         val rawList = when (slotFilter) {
@@ -1089,9 +958,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val filter = _formatFilter.value
         val paired = _pairRawJpg.value
         val starredOnly = _starredOnlyFilter.value
-        val showRejected = _showRejectedFilter.value
 
-        val mergedAll = if (paired && filter == PhotoFormatFilter.ALL) {
+        val mergedList = if (paired && filter == PhotoFormatFilter.ALL) {
             buildPairedPhotoList(rawList)
         } else {
             when (filter) {
@@ -1101,17 +969,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        _rejectedCount.value = mergedAll.count { it.isRejected }
-        val afterReject = if (showRejected) {
-            mergedAll.filter { it.isRejected }
-        } else {
-            mergedAll.filter { !it.isRejected }
-        }
-
         val undownloadedOnly = _undownloadedOnlyFilter.value
-        _starredCount.value = afterReject.count { it.isStarred }
-        _undownloadedCount.value = afterReject.count { !it.isDownloaded }
-        val afterStar = if (starredOnly) afterReject.filter { it.isStarred } else afterReject
+        _starredCount.value = mergedList.count { it.isStarred }
+        _undownloadedCount.value = mergedList.count { !it.isDownloaded }
+        val afterStar = if (starredOnly) mergedList.filter { it.isStarred } else mergedList
         val finalDisplay = if (undownloadedOnly) afterStar.filter { !it.isDownloaded } else afterStar
         _displayPhotos.value = finalDisplay
     }
@@ -1433,6 +1294,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         sourceRawPath = null,
                         isRawSource = false,
                         unCroppedGradedBitmap = bmp,
+                        croppedOriginalBitmap = null,
+                        gradedNoWatermarkBitmap = null,
                         fullscreenHighResBitmap = null,
                         sourceFileName = photo.file,
                         config = nextCfg,
@@ -1578,7 +1441,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun enqueueOnlyUndownloaded() {
-        val undownloaded = _displayPhotos.value.filter { !it.isDownloaded && !it.isRejected }
+        val undownloaded = _displayPhotos.value.filter { !it.isDownloaded }
         if (undownloaded.isEmpty()) { showToast("当前列表照片已全部同步完毕"); return }
         enqueueDownload(undownloaded, _defaultQuality.value)
     }
@@ -2452,6 +2315,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun invalidatePreToneCache() {
         cachedPreToneKey = ""
         cachedPreToneBitmap = null
+        cachedCroppedOrigKey = ""
+        cachedCroppedOrigBitmap = null
     }
 
     private suspend fun ensureSpektraPreviewSessionOpened(state: WatermarkEditorState): Long = withContext(Dispatchers.IO) {
@@ -3004,15 +2869,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (st.isLoadingFullscreenHd || (st.sourceBitmap == null && !st.isRawSource)) return
         viewModelScope.launch {
             _watermarkState.update { it.copy(isLoadingFullscreenHd = true) }
-            val hdState = st.copy(config = st.config.copy(highQualityExport = false))
-            val bmp = renderFullPipeline(hdState, isExport = true, exportMaxEdgeOverride = 2800)?.first
-            _watermarkState.update {
-                it.copy(
-                    fullscreenHighResBitmap = bmp ?: it.fullscreenHighResBitmap,
-                    isLoadingFullscreenHd = false
-                )
+            try {
+                val hdState = st.copy(config = st.config.copy(highQualityExport = false))
+                val bmp = renderFullPipeline(hdState, isExport = true, exportMaxEdgeOverride = 2800)?.first
+                _watermarkState.update {
+                    it.copy(fullscreenHighResBitmap = bmp ?: it.fullscreenHighResBitmap)
+                }
+                if (bmp != null) {
+                    showToast("高清局部检视已就绪 (${bmp.width}×${bmp.height})，可放大至 8× 查看细节")
+                } else {
+                    showToast("高清检视渲染失败，请重试")
+                }
+            } catch (_: OutOfMemoryError) {
+                System.gc()
+                showToast("当前可用内存不足，无法加载 2800px 高清检视")
+            } catch (t: Throwable) {
+                showToast("高清检视加载失败: ${t.localizedMessage ?: t.javaClass.simpleName}")
+            } finally {
+                _watermarkState.update { it.copy(isLoadingFullscreenHd = false) }
             }
-            if (bmp != null) showToast("高清局部检视已就绪 (${bmp.width}×${bmp.height})，可放大至 8× 查看细节")
         }
     }
 
@@ -3134,6 +3009,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         sourceRawPath = null,
                         isRawSource = false,
                         unCroppedGradedBitmap = bmp,
+                        croppedOriginalBitmap = null,
+                        gradedNoWatermarkBitmap = null,
                         fullscreenHighResBitmap = null,
                         sourceFileName = resolveUriDisplayName(uri).ifBlank { "PENTAX_${System.currentTimeMillis() % 100000}.jpg" },
                         config = nextConfig,
@@ -3214,6 +3091,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 sourceRawPath = rawFile.absolutePath,
                 isRawSource = true,
                 unCroppedGradedBitmap = fallbackBmp ?: state.sourceBitmap,
+                croppedOriginalBitmap = null,
+                gradedNoWatermarkBitmap = null,
                 fullscreenHighResBitmap = null,
                 sourceFileName = displayName,
                 colorGradeMode = ColorGradeMode.SPEKTRA_DARKROOM,
@@ -3454,10 +3333,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!isExport && overrideSourceBitmap == null) {
             val gradedClean = toned.copy(Bitmap.Config.ARGB_8888, false)
             val origForWiper = src?.let { rawSrc ->
-                val scaledOrig = scaleBitmapToMaxEdge(rawSrc, 1600)
-                val croppedOrig = ImageCropStraighten.apply(scaledOrig, state.cropConfig)
-                if (scaledOrig !== rawSrc && croppedOrig !== scaledOrig) scaledOrig.recycle()
-                if (croppedOrig === rawSrc) croppedOrig.copy(Bitmap.Config.ARGB_8888, false) else croppedOrig
+                val origKey = "${System.identityHashCode(rawSrc)}|${state.cropConfig.hashCode()}"
+                val existingOrig = cachedCroppedOrigBitmap
+                if (origKey == cachedCroppedOrigKey && existingOrig != null && !existingOrig.isRecycled) {
+                    existingOrig
+                } else {
+                    val scaledOrig = scaleBitmapToMaxEdge(rawSrc, 1600)
+                    val croppedOrig = ImageCropStraighten.apply(scaledOrig, state.cropConfig)
+                    if (scaledOrig !== rawSrc && croppedOrig !== scaledOrig) scaledOrig.recycle()
+                    val safeCopy = if (croppedOrig === rawSrc) croppedOrig.copy(Bitmap.Config.ARGB_8888, false) else croppedOrig
+                    cachedCroppedOrigKey = origKey
+                    cachedCroppedOrigBitmap = safeCopy
+                    safeCopy
+                }
             }
             _watermarkState.update {
                 it.copy(
@@ -3654,8 +3542,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val cropRatioOnly = CropStraightenConfig(aspectRatio = state.cropConfig.aspectRatio)
             val maxEdge = if (baseConfig.highQualityExport) null else 2560
             var successCount = 0
-
             var cancelled = false
+            releaseSpektraSession()
             try {
             uris.forEachIndexed { idx, uri ->
                 if (!isActive) { cancelled = true; return@forEachIndexed }

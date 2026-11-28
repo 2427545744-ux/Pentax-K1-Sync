@@ -78,26 +78,52 @@ inline uint8_t linear_to_srgb8(float v) {
     return static_cast<uint8_t>(std::clamp(q, 0, 255));
 }
 
-inline float smoothstep_f(float e0, float e1, float x) {
-    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
-
 inline float soft_shoulder_f(float x) {
     if (x <= 0.88f) return x;
     const float over = x - 0.88f;
     return 0.88f + 0.12f * (over / (over + 0.12f));
 }
 
+/**
+ * True CIECAM-style Viewing-Surround Adaptation curve (Dark-Surround Projection -> Phone OLED Display):
+ * Applies pure monotonic power adaptation `pow(l, gamma) * gain` with soft highlight shoulder above 0.88.
+ * Zero shadow dead-zone so crushed 16-bit shadows from Slide (Velvia/Provia) and Cinema Print (Kodak 2383)
+ * decompress smoothly back into rich midtones without a spiky left pile or hollow midtone valley!
+ */
 inline float eval_display_cal_luma(float l, const DisplayToneCal& cal) {
     if (l <= 1e-6f) return 0.0f;
-    float v = soft_shoulder_f(l * cal.gain);
-    if (cal.gamma < 0.999f) {
-        const float wMid = smoothstep_f(0.02f, 0.18f, v);
-        const float lifted = std::pow(std::clamp(v, 0.0f, 1.0f), cal.gamma);
-        v = v * (1.0f - wMid) + lifted * wMid;
+    const float base = (cal.gamma < 0.999f) ? std::pow(std::clamp(l, 0.0f, 1.0f), cal.gamma) : l;
+    return std::clamp(soft_shoulder_f(base * cal.gain), 0.0f, 1.0f);
+}
+
+void compute_prophoto_linear_srgb_stats(
+    const float* rgb, uint32_t w, uint32_t h,
+    float& outP50, float& outP98
+) {
+    constexpr float M[9] = {
+         2.0341930f, -0.7274200f, -0.3067660f,
+        -0.2288270f,  1.2317500f, -0.0029220f,
+        -0.0085650f, -0.1532730f,  1.1618390f
+    };
+    std::array<uint64_t, 256> hist{};
+    uint64_t total = 0;
+    const uint32_t stepY = std::max(1u, h / 256u);
+    const uint32_t stepX = std::max(1u, w / 256u);
+    for (uint32_t y = 0; y < h; y += stepY) {
+        for (uint32_t x = 0; x < w; x += stepX) {
+            const float* src = rgb + (static_cast<size_t>(y) * w + x) * 3u;
+            const float r = M[0] * src[0] + M[1] * src[1] + M[2] * src[2];
+            const float g = M[3] * src[0] + M[4] * src[1] + M[5] * src[2];
+            const float b = M[6] * src[0] + M[7] * src[1] + M[8] * src[2];
+            const uint8_t r8 = linear_to_srgb8(r);
+            const uint8_t g8 = linear_to_srgb8(g);
+            const uint8_t b8 = linear_to_srgb8(b);
+            const uint32_t lum = (77u * r8 + 150u * g8 + 29u * b8) >> 8;
+            hist[std::min(255u, lum)]++;
+            total++;
+        }
     }
-    return std::clamp(v, 0.0f, 1.0f);
+    compute_hist_percentiles(hist, total, outP50, outP98);
 }
 
 void compute_hist_percentiles(const std::array<uint64_t, 256>& hist, uint64_t total, float& outP50, float& outP98) {
@@ -162,24 +188,29 @@ DisplayToneCal solve_display_tone_cal(
     float outP50, float outP98
 ) {
     DisplayToneCal cal{};
-    if (outP98 <= 0.16f) return cal;
+    if (outP98 <= 0.14f) return cal;
 
-    float targetP98 = hasRefStats
+    const float targetP98 = hasRefStats
         ? std::clamp(refP98, 0.42f, 0.96f)
-        : (outP98 > 0.45f ? 0.94f : std::min(0.90f, outP98 * 1.15f));
+        : (outP98 > 0.45f ? 0.94f : std::min(0.90f, outP98 * 1.18f));
+    const float targetP50 = hasRefStats
+        ? std::clamp(refP50, 0.14f, 0.62f)
+        : (outP50 > 0.08f ? 0.45f : outP50);
 
-    if (outP98 < targetP98) {
-        cal.gain = std::clamp(targetP98 / outP98, 1.0f, 1.38f);
+    // Solve viewing-surround gamma jointly on normalized median ratio `(outP50 / outP98)^gamma -> rGoal`
+    // Blends 85% toward original photo balance while preserving 15% of each film's authentic contrast character!
+    const float rOut = std::clamp(outP50 / std::max(0.05f, outP98), 0.04f, 0.92f);
+    const float rTgt = std::clamp(targetP50 / std::max(0.10f, targetP98), 0.08f, 0.85f);
+    const float rGoal = rOut * 0.15f + rTgt * 0.85f;
+
+    if (rOut < rGoal * 0.98f) {
+        const float rawGamma = std::log(rGoal) / std::log(rOut);
+        cal.gamma = std::clamp(rawGamma, 0.54f, 1.0f);
     }
 
-    const float midAfterGain = soft_shoulder_f(outP50 * cal.gain);
-    float targetP50 = hasRefStats
-        ? std::clamp(refP50, 0.14f, 0.62f)
-        : (outP50 > 0.16f ? 0.45f : outP50);
-
-    if (midAfterGain > 0.06f && midAfterGain < targetP50 * 0.97f && targetP50 < 0.95f) {
-        const float rawGamma = std::log(targetP50) / std::log(midAfterGain);
-        cal.gamma = std::clamp(rawGamma, 0.76f, 1.0f);
+    const float y98Base = std::pow(std::clamp(outP98, 0.05f, 1.0f), cal.gamma);
+    if (y98Base < targetP98) {
+        cal.gain = std::clamp(targetP98 / std::max(0.15f, y98Base), 1.0f, 1.48f);
     }
     return cal;
 }
@@ -695,8 +726,11 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeOpenRawFile(
     }
 
     auto* holder = new SessionHolder();
+    float rawRefP50 = 0.46f, rawRefP98 = 0.94f;
+    compute_prophoto_linear_srgb_stats(uploadPtr, uploadW, uploadH, rawRefP50, rawRefP98);
     holder->session = sess; holder->width = uploadW; holder->height = uploadH;
     holder->is_raw = true; holder->is_half_size = (halfSize == JNI_TRUE); holder->camera_model = modelName;
+    holder->ref_p50 = rawRefP50; holder->ref_p98 = rawRefP98; holder->has_ref_stats = true;
     return reinterpret_cast<jlong>(holder);
 }
 
@@ -1007,7 +1041,11 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
         return nullptr;
     }
 
-    return render_full_rgb_tiled(env, decoded.rgb.data(), decoded.width, decoded.height, true, paramsIn, displayCalibrate == JNI_TRUE);
+    float rawRefP50 = 0.46f, rawRefP98 = 0.94f;
+    if (displayCalibrate == JNI_TRUE) {
+        compute_prophoto_linear_srgb_stats(decoded.rgb.data(), decoded.width, decoded.height, rawRefP50, rawRefP98);
+    }
+    return render_full_rgb_tiled(env, decoded.rgb.data(), decoded.width, decoded.height, true, paramsIn, displayCalibrate == JNI_TRUE, true, rawRefP50, rawRefP98);
 }
 
 JNIEXPORT jstring JNICALL

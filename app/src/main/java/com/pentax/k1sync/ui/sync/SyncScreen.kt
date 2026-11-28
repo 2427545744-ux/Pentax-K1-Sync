@@ -336,7 +336,7 @@ fun SyncScreen(viewModel: MainViewModel) {
                         modifier = Modifier
                             .weight(1f).height(38.dp).clip(RoundedCornerShape(10.dp)).background(ObsidianBg)
                             .border(0.5.dp, HairlineBorder, RoundedCornerShape(10.dp))
-                            .clickable { exportBackupLauncher.launch("PentaxK1Sync_Backup.json") },
+                            .clickable { exportBackupLauncher.launch("PentaxLab_Backup.json") },
                         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(Icons.Rounded.CloudUpload, null, tint = PentaxGreen, modifier = Modifier.size(15.dp))

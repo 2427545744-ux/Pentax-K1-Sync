@@ -192,7 +192,7 @@ object PhotoCollageGenerator {
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
             textAlign = Paint.Align.CENTER
         }
-        canvas.drawText("PENTAX K-1 SYNC · DARKROOM PROOF SHEET", canvasW * 0.5f, canvasH - 42f, footPaint)
+        canvas.drawText("PENTAX LAB · DARKROOM PROOF SHEET", canvasW * 0.5f, canvasH - 42f, footPaint)
         out
     }
 

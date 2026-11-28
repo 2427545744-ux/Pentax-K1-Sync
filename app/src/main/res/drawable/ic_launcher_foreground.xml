@@ -4,48 +4,12 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Official Geometric PENTAX Wordmark (centered inside 108x108 safe zone: x=23..85, y=47.2..58.4) -->
     <path
-        android:fillColor="#1E232B"
-        android:strokeColor="#9AA4B2"
-        android:strokeWidth="1.4"
-        android:strokeLineJoin="round"
-        android:pathData="M24,68 L28,48 L39,43 L45,31 L63,31 L69,43 L80,48 L84,68 L77,76 L31,76 Z" />
+        android:fillColor="#FFFFFF"
+        android:pathData="M23.00,47.21 L25.63,47.21 L25.63,58.39 L23.00,58.39 Z M23.00,47.21 L29.48,47.21 L29.48,49.84 L23.00,49.84 Z M23.00,52.13 L29.48,52.13 L29.48,54.75 L23.00,54.75 Z M29.14,47.21 C32.61,47.21 32.61,54.75 29.14,54.75 L29.14,52.13 C29.81,52.13 29.81,49.84 29.14,49.84 Z M33.50,47.21 L36.13,47.21 L36.13,58.39 L33.50,58.39 Z M33.50,47.21 L41.99,47.21 L41.99,49.84 L33.50,49.84 Z M33.50,51.57 L40.76,51.57 L40.76,54.04 L33.50,54.04 Z M33.50,55.76 L41.99,55.76 L41.99,58.39 L33.50,58.39 Z M43.67,47.21 L46.29,47.21 L46.29,58.39 L43.67,58.39 Z M50.65,47.21 L53.27,47.21 L53.27,58.39 L50.65,58.39 Z M43.67,47.21 L46.69,47.21 L53.27,58.39 L50.25,58.39 Z M54.73,47.21 L63.89,47.21 L63.89,49.84 L54.73,49.84 Z M57.99,47.21 L60.62,47.21 L60.62,58.39 L57.99,58.39 Z M67.89,47.21 L70.83,47.21 L66.95,58.39 L64.11,58.39 Z M67.89,47.21 L70.83,47.21 L74.61,58.39 L71.78,58.39 Z M66.23,54.03 L72.49,54.03 L72.49,56.39 L66.23,56.39 Z M75.28,47.21 L78.38,47.21 L85.00,58.39 L81.90,58.39 Z M81.90,47.21 L85.00,47.21 L78.38,58.39 L75.28,58.39 Z" />
+    <!-- Signature Pentax Crimson Precision Bar -->
     <path
-        android:fillColor="#2D3542"
-        android:pathData="M28,48 L39,43 L45,31 L54,31 L54,44 L36,48 L30,66 L24,68 Z" />
-    <path
-        android:fillColor="#E2E8F0"
-        android:pathData="M45.8,31.8 L62.2,31.8 L64.5,35.6 L43.5,35.6 Z" />
-    <path
-        android:fillColor="#13171D"
-        android:pathData="M63,31 L69,43 L80,48 L84,68 L77,76 L72,66 L76,50 L66,46 L61,35.6 Z" />
-    <path
-        android:strokeColor="#475569"
-        android:strokeWidth="1.0"
-        android:fillColor="#00000000"
-        android:pathData="M29,51 L38,47 M79,51 L70,47" />
-    <path
-        android:fillColor="#090B0E"
-        android:strokeColor="#64748B"
-        android:strokeWidth="1.2"
-        android:pathData="M54,44 A14.5,14.5 0 1,0 54,73 A14.5,14.5 0 1,0 54,44 Z" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#22C55E"
-        android:strokeWidth="2.3"
-        android:pathData="M54,47.5 A11,11 0 1,0 54,69.5 A11,11 0 1,0 54,47.5 Z" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#6622C55E"
-        android:strokeWidth="0.9"
-        android:pathData="M54,51.2 A7.3,7.3 0 1,0 54,65.8 A7.3,7.3 0 1,0 54,51.2 Z" />
-    <path
-        android:fillColor="#D9F99D"
-        android:pathData="M49.5,52.2 A2.3,2.3 0 1,0 49.5,56.8 A2.3,2.3 0 1,0 49.5,52.2 Z" />
-    <path
-        android:fillColor="#22C55E"
-        android:pathData="M58.5,61.2 A1.5,1.5 0 1,0 58.5,64.2 A1.5,1.5 0 1,0 58.5,61.2 Z" />
-    <path
-        android:fillColor="#E11D48"
-        android:pathData="M73.5,53.5 A2.1,2.1 0 1,0 73.5,57.7 A2.1,2.1 0 1,0 73.5,53.5 Z" />
+        android:fillColor="#D0122A"
+        android:pathData="M46.00,62.80 L62.00,62.80 L62.00,64.60 L46.00,64.60 Z" />
 </vector>

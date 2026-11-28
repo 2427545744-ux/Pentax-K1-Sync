@@ -95,16 +95,6 @@ class CameraRepository(
         return thumbCache.put(cacheKey, bytes)
     }
 
-    suspend fun deletePhoto(photo: CameraPhoto): Result<Unit> {
-        return if (isMockMode) {
-            delay(80)
-            if (mockRepo.deletePhoto(photo)) Result.success(Unit)
-            else Result.failure(IllegalStateException("模拟卡中未找到该照片"))
-        } else {
-            apiClient.deletePhoto(photo)
-        }
-    }
-
     fun getCachedPreview(photo: CameraPhoto): Bitmap? {
         val key = "${if (isMockMode) "mock" else "real"}_${photo.uniqueId}_view"
         return previewCache.get(key)
