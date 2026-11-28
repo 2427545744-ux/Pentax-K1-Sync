@@ -46,10 +46,10 @@ object SpektraNativeBridge {
         bitmap: Bitmap,
         paramsJson: String,
         displayCalibrate: Boolean,
-        lockedGain: Float = 0f,
-        lockedGamma: Float = 0f,
-        targetPreviewP50: Float = 0f,
-        targetPreviewP98: Float = 0f
+        lockedGain: Float,
+        lockedGamma: Float,
+        targetPreviewP50: Float,
+        targetPreviewP98: Float
     ): Bitmap?
     external fun nativeRenderRawFullTiled(
         filePath: String,
@@ -59,10 +59,10 @@ object SpektraNativeBridge {
         tint: Double,
         paramsJson: String,
         displayCalibrate: Boolean,
-        lockedGain: Float = 0f,
-        lockedGamma: Float = 0f,
-        targetPreviewP50: Float = 0f,
-        targetPreviewP98: Float = 0f
+        lockedGain: Float,
+        lockedGamma: Float,
+        targetPreviewP50: Float,
+        targetPreviewP98: Float
     ): Bitmap?
     external fun nativeSetParams(handle: Long, paramsJson: String): String
     external fun nativeSolve(handle: Long, target: String): String

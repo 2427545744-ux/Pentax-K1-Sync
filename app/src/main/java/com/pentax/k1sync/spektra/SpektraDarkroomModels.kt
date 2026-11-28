@@ -161,6 +161,9 @@ data class SpektraDarkroomParams(
                 cameraFilter = cf,
                 diffusionFamily = diff,
                 diffusionStrength = obj.optDouble("diffusionStrength", 0.65).toFloat(),
+                displayToneCalibrate = obj.optBoolean("displayToneCalibrate", true),
+                pushPullStops = obj.optInt("pushPullStops", 0).coerceIn(-1, 2),
+                tungsten85bActive = obj.optBoolean("tungsten85bActive", false),
                 leakKind = leak,
                 leakAmount = obj.optDouble("leakAmount", 1.0).toFloat(),
                 leakSeed = obj.optInt("leakSeed", 42)
@@ -296,6 +299,9 @@ data class SpektraDarkroomParams(
         put("yFilterShift", yFilterShift.toDouble())
         put("diffusionFamily", diffusionFamily.name)
         put("diffusionStrength", diffusionStrength.toDouble())
+        put("displayToneCalibrate", displayToneCalibrate)
+        put("pushPullStops", pushPullStops)
+        put("tungsten85bActive", tungsten85bActive)
         put("leakKind", leakKind.name)
         put("leakAmount", leakAmount.toDouble())
         put("leakSeed", leakSeed)

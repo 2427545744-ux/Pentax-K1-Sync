@@ -162,6 +162,7 @@ data class PostToneConfig(
         get() = !hasWhiteBalance &&
             !hasToneAdjust &&
             !hasToneCurve &&
+            colorDensity < 0.01f &&
             abs(vibrance) < 0.01f &&
             abs(saturation) < 0.01f &&
             !hasColorBalance &&
@@ -201,7 +202,10 @@ data class PostToneConfig(
         if (!isLinearCurve(greenCurve)) put("greenCurve", JSONArray(greenCurve.map { it.toDouble() }))
         if (!isLinearCurve(blueCurve)) put("blueCurve", JSONArray(blueCurve.map { it.toDouble() }))
         put("shadows", shadows.toDouble())
+        put("whites", whites.toDouble())
+        put("blacks", blacks.toDouble())
         put("contrast", contrast.toDouble())
+        put("colorDensity", colorDensity.toDouble())
         put("vibrance", vibrance.toDouble())
         put("saturation", saturation.toDouble())
         put("preserveLuminosity", preserveLuminosity)
@@ -261,7 +265,10 @@ data class PostToneConfig(
                 greenCurve = parseCurve(obj.optJSONArray("greenCurve")),
                 blueCurve = parseCurve(obj.optJSONArray("blueCurve")),
                 shadows = obj.optDouble("shadows", 0.0).toFloat().coerceIn(-1f, 1f),
+                whites = obj.optDouble("whites", 0.0).toFloat().coerceIn(-1f, 1f),
+                blacks = obj.optDouble("blacks", 0.0).toFloat().coerceIn(-1f, 1f),
                 contrast = obj.optDouble("contrast", 0.0).toFloat().coerceIn(-1f, 1f),
+                colorDensity = obj.optDouble("colorDensity", 0.0).toFloat().coerceIn(0f, 1f),
                 vibrance = obj.optDouble("vibrance", 0.0).toFloat().coerceIn(-1f, 1f),
                 saturation = obj.optDouble("saturation", 0.0).toFloat().coerceIn(-1f, 1f),
                 preserveLuminosity = obj.optBoolean("preserveLuminosity", true),

@@ -264,10 +264,10 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                     .padding(10.dp),
                 contentAlignment = Alignment.Center
             ) {
-                val shownBitmap = if (holdingCompareOriginal && state.sourceBitmap != null) {
-                    state.sourceBitmap
-                } else {
-                    state.previewBitmap
+                val shownBitmap = when {
+                    holdingCompareOriginal && state.sourceBitmap != null -> state.sourceBitmap
+                    state.showClippingWarning && state.clippingPreviewBitmap != null -> state.clippingPreviewBitmap
+                    else -> state.previewBitmap
                 }
                 if (shownBitmap != null) {
                     Image(
@@ -357,6 +357,7 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                         Row(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
+                                .padding(top = 26.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(Color(0xD6121418))
                                 .border(0.6.dp, WarmAmber.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
@@ -393,6 +394,16 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (state.showClippingWarning) PentaxRed.copy(alpha = 0.85f) else Color(0xB8000000))
+                                .border(0.5.dp, if (state.showClippingWarning) PentaxRed else Color(0x44FFFFFF), RoundedCornerShape(16.dp))
+                                .clickable { viewModel.toggleClippingWarning() }
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Text("溢出", color = Color.White, fontSize = 10.sp, fontWeight = if (state.showClippingWarning) FontWeight.Bold else FontWeight.Normal)
+                        }
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(16.dp))

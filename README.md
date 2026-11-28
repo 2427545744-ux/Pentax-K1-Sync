@@ -1,4 +1,4 @@
-# Pentax Lab v7.8.0
+# Pentax Lab v7.8.1
 
 专为 **PENTAX K-1（一代）** 打造的原生 Android 图传、无线遥控与 SpektraLab 81 波长物理暗房客户端（Kotlin + Jetpack Compose + C++20 JNI + Vulkan Compute + LibRaw 0.22.2）。
 
@@ -182,3 +182,10 @@
   - **精简重叠彩度滑块**：基础栏聚焦 **`胶片色彩密度`** 与 **`全局饱和度`**，移除与色彩密度高度重叠的自然饱和度界面滑块（底层字段与旧配方/预设渲染 100% 兼容）；
   - **折叠高级混色层**：「色彩平衡」页默认仅展示清晰直观的 PS 三区色彩平衡，将 **混合模式调色层** 折叠进「高级混色层 ▸」（激活时展示模式/不透明度胶囊并支持一键关闭）；
   - **RAW 白平衡防打架引导**：编辑 14-bit RAW 时在通用白平衡下方提示优先使用暗房解码色温，支持一键跳回暗房。
+
+## v7.8.1 Kotlin 2.0 编译修复 & 漏接项补全
+- **彻底修复 `compileReleaseKotlin` 报错**：移除 `SpektraNativeBridge.kt` 中 2 个 JNI `external fun`（`nativeRenderBitmapFullTiled`、`nativeRenderRawFullTiled`）上 Kotlin 2.0 禁止的默认参数值，并将批量导出调用处显式补齐参数，同时让批量导出同步应用迫冲/减冲与日光 85B 校正。
+- **补齐 3 处遗漏功能与配方保存**：
+  - `WatermarkScreen.kt` 补齐预览区 **`溢出`** 按钮、红蓝过曝/欠曝叠加渲染，以及后台 RAW 升级胶囊的防重叠定位；
+  - `PostDarkroomAdjuster.kt` 补齐 `PostToneConfig.isIdentity` 对 `colorDensity` 的判断，以及 `whites / blacks / colorDensity` 的 JSON 配方持久化；
+  - `SpektraDarkroomModels.kt` 补齐 `displayToneCalibrate / pushPullStops / tungsten85bActive` 的暗房配方持久化。

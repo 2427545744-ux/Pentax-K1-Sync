@@ -3563,6 +3563,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bmp
     }
 
+    private fun resolveEffectivePostTone(state: WatermarkEditorState): PostToneConfig {
+        if (state.colorGradeMode != ColorGradeMode.SPEKTRA_DARKROOM) return state.postTone
+        val spkP = state.spektraParams
+        val need85b = spkP.tungsten85bActive
+        val pushF = spkP.pushPullStops.coerceIn(-1, 2).toFloat()
+        if (!need85b && pushF == 0f) return state.postTone
+        return state.postTone.copy(
+            temperature = (state.postTone.temperature + if (need85b) 0.56f else 0f).coerceIn(-1f, 1f),
+            tint = (state.postTone.tint + if (need85b) 0.08f else 0f).coerceIn(-1f, 1f),
+            contrast = (state.postTone.contrast + pushF * 0.14f).coerceIn(-1f, 1f),
+            blacks = (state.postTone.blacks - if (pushF > 0f) pushF * 0.08f else 0f).coerceIn(-1f, 1f)
+        )
+    }
+
     private fun buildPreToneCacheKey(state: WatermarkEditorState): String {
         return buildString {
             append(System.identityHashCode(state.sourceBitmap))
@@ -3639,20 +3653,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Couple Darkroom chemistry finishing (Wratten 85B Daylight Filter + Push/Pull contrast shaping) identically in preview & export!
-        val effectivePostTone = if (state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM) {
-            val spkP = state.spektraParams
-            val need85b = spkP.tungsten85bActive
-            val pushF = spkP.pushPullStops.coerceIn(-1, 2).toFloat()
-            if (need85b || pushF != 0f) {
-                state.postTone.copy(
-                    temperature = (state.postTone.temperature + if (need85b) 0.56f else 0f).coerceIn(-1f, 1f),
-                    tint = (state.postTone.tint + if (need85b) 0.08f else 0f).coerceIn(-1f, 1f),
-                    contrast = (state.postTone.contrast + pushF * 0.14f).coerceIn(-1f, 1f),
-                    blacks = (state.postTone.blacks - if (pushF > 0f) pushF * 0.08f else 0f).coerceIn(-1f, 1f)
-                )
-            } else state.postTone
-        } else state.postTone
+        val effectivePostTone = resolveEffectivePostTone(state)
 
         val toned = PostDarkroomAdjuster.apply(
             source = cropped,
@@ -3797,7 +3798,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val spektraJson = state.spektraParams.toEngineJson()
             val lutPreset = state.activeLutPreset
             val lutIntensity = state.lutIntensity
-            val postToneSnap = state.postTone
+            val postToneSnap = resolveEffectivePostTone(state)
             val cropRatioOnly = CropStraightenConfig(aspectRatio = state.cropConfig.aspectRatio)
             val maxEdge = if (baseConfig.highQualityExport) null else 2560
             var successCount = 0
@@ -3820,7 +3821,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                         val working = if (maxEdge != null) scaleBitmapToMaxEdge(bmp, maxEdge) else bmp
                         val graded: Bitmap = if (useSpektra) {
-                            SpektraNativeBridge.nativeRenderBitmapFullTiled(working, spektraJson, state.spektraParams.displayToneCalibrate) ?: working
+                            SpektraNativeBridge.nativeRenderBitmapFullTiled(working, spektraJson, state.spektraParams.displayToneCalibrate, 0f, 0f, 0f, 0f) ?: working
                         } else {
                             CubeLutEngine.applyLut(working, lutPreset, lutIntensity)
                         }
@@ -3893,14 +3894,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val working = if (maxEdge != null) scaleBitmapToMaxEdge(bmp, maxEdge) else bmp
                     val graded: Bitmap = if (useSpektra) {
                         // Uses overlapped-band full-resolution tiled renderer: zero black-half bug & full resolution!
-                        SpektraNativeBridge.nativeRenderBitmapFullTiled(working, spektraJson, state.spektraParams.displayToneCalibrate) ?: working
+                        SpektraNativeBridge.nativeRenderBitmapFullTiled(working, spektraJson, state.spektraParams.displayToneCalibrate, 0f, 0f, 0f, 0f) ?: working
                     } else {
                         CubeLutEngine.applyLut(working, lutPreset, lutIntensity)
                     }
 
                     val cropped = ImageCropStraighten.apply(graded, cropRatioOnly)
                     val toned = PostDarkroomAdjuster.apply(
-                        cropped, state.postTone, photoCfg.showVintageDateImprint, photoCfg.dateTime
+                        cropped, resolveEffectivePostTone(state), photoCfg.showVintageDateImprint, photoCfg.dateTime
                     )
                     val rendered = if (photoCfg.watermarkEnabled) PentaxWatermarkRenderer.render(toned, photoCfg) else toned
                     val outName = "PENTAX_BATCH_${System.currentTimeMillis() % 100000}_${idx + 1}.jpg"
