@@ -42,7 +42,17 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -92,6 +102,24 @@ fun SyncScreen(viewModel: MainViewModel) {
     val cacheSizeMb by viewModel.cacheSizeMbState.collectAsState()
     val useOkHttpCompat by viewModel.useOkHttpCompatDownload.collectAsState()
     val linkTelemetry by viewModel.wifiLinkTelemetry.collectAsState()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var batteryIgnored by remember {
+        mutableStateOf(
+            (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.isIgnoringBatteryOptimizations(context.packageName) == true
+        )
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                batteryIgnored = (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                    ?.isIgnoringBatteryOptimizations(context.packageName) == true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
     val tasks by viewModel.transferTasks.collectAsState()
     val apiLogEnabled by viewModel.apiLogEnabled.collectAsState()
     val apiLogs by viewModel.apiLogEntries.collectAsState()
@@ -505,6 +533,49 @@ fun SyncScreen(viewModel: MainViewModel) {
                         checked = useOkHttpCompat, onCheckedChange = { viewModel.setUseOkHttpCompatDownload(it) },
                         colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = WarmAmber, uncheckedTrackColor = ObsidianBg, uncheckedBorderColor = HairlineBorder)
                     )
+                }
+                HorizontalDivider(thickness = 0.5.dp, color = SubtleDivider)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text("后台防断流 · 电池策略白名单", color = InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = if (batteryIgnored) "已放行电池无限制 · 切出应用可持续保活传图（小窗可保满速）"
+                            else "切出应用易被系统省电冻结断流，点右侧放行「无限制」",
+                            color = if (batteryIgnored) PentaxGreen else InkSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (batteryIgnored) PentaxGreen.copy(alpha = 0.16f) else WarmAmber.copy(alpha = 0.20f))
+                            .border(0.6.dp, if (batteryIgnored) PentaxGreen else WarmAmber, RoundedCornerShape(8.dp))
+                            .clickable {
+                                try {
+                                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                        data = Uri.parse("package:${context.packageName}")
+                                    }
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {
+                                    try {
+                                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                    } catch (_: Exception) {
+                                        viewModel.showToast("请在系统设置 → 应用 → Pentax Lab → 电池中设为「无限制」")
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (batteryIgnored) "已放行 ✓" else "去放行",
+                            color = if (batteryIgnored) PentaxGreen else WarmAmber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
                 HorizontalDivider(thickness = 0.5.dp, color = SubtleDivider)
                 Row(

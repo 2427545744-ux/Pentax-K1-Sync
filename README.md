@@ -1,4 +1,4 @@
-# Pentax Lab v7.8.2
+# Pentax Lab v7.9.1
 
 专为 **PENTAX K-1（一代）** 打造的原生 Android 图传、无线遥控与 SpektraLab 81 波长物理暗房客户端（Kotlin + Jetpack Compose + C++20 JNI + Vulkan Compute + LibRaw 0.22.2）。
 
@@ -193,3 +193,23 @@
 ## v7.8.2 修复 Kotlin 2.0 编译器内部错误（MethodTooLargeException / ICE）
 - **模块化拆分 `WatermarkScreen.kt`**：将原 1,433 行、超 100KB 的单体 `WatermarkScreen()` 拆分为 7 个职责清晰、均小于 380 行的独立 `@Composable` 子组件（`WatermarkScreen`、`DarkroomLutWorkbenchTab`、`DarkroomAdvancedSection`、`CropStraightenWorkbenchTab`、`WatermarkTemplatesWorkbenchTab`、`WatermarkAppearanceWorkbenchTab`、`LensExifWorkbenchTab`），彻底消除 Jetpack Compose 编译器生成字节码超 JVM 64KB 单方法硬上限导致的 `Internal compiler error`。
 - **消除协程内联 Lambda 提前返回隐患（`MainViewModel.kt`）**：将后台 RAW 流式下载回调的 `streamRes.onSuccess { ... return@onSuccess }` 重写为标准非内联 `if/else` 结构，避免 Kotlin 2.0 K2 协程状态机降级异常；同步将 Gradle 守护进程堆上限提升至 `4096m`。
+
+## v7.9.0 胶片物理 · 数码传感器 · 线性光调色 & 全链路后台防断流全面升级
+- **胶片物理与冲洗工艺校准**：
+  - **修复 Wratten 85B 过黄问题**：14-bit RAW 在 LibRaw 乳剂曝光前执行温和的 `+24 Mired` 物理色温暖移（蓝敏层不过曝、相纸纸白干净不发黄）；JPG 改走全新线性光白平衡执行克制的 `+0.22` 校冷中和（告别一片死黄）。
+  - **校准迫冲/减冲显影动力学**：取消迫冲强制整体过曝 `+0.30 EV/档` 的失真偏移，改为贴合真实显影罐特性的反差/颗粒/DIR/暗部沉降联动（减冲柔化反差并微抬通透阴影）。
+- **数码相机传感器原理优化（K-1 14-bit RAW）**：
+  - `spektra_jni.cpp` 将 LibRaw 快速预览解码切换为 **`p.highlight = 2`（Blend 高光融合重建）**，保留 K-1 14-bit 传感器未饱和通道的 1～1.5 档高光渐变而不引入亮度漂移或品红伪色。
+- **现代色彩科学调色管线升级（`PostDarkroomAdjuster.kt`）**：
+  - 通用白平衡全面迁移至 **真线性光域（Linear Light）**（4096 项查找表零性能损耗 + BT.709 亮度守恒 + 亮部高光柔和滚落），彻底消除 sRGB Gamma 空间硬乘导致的高光偏黄/偏青断层；
+  - 光影塑形（高光/阴影/白场/黑场/对比度）引入 **保色相高光滚落**，防止提亮时夕阳变假黄、蓝天变青；全局统一 **BT.709 亮度系数**，压暗天空蓝时联动偏振镜式微增纯度。
+- **实际使用场景彻底根治「切出应用传输中断」**：
+  - 重构 `TransferForegroundService`：仅首次前台拉起服务，后续进度直接走 `NotificationManager.notify()` 刷新，彻底消灭 Android 12–15 后台 `ForegroundServiceStartNotAllowedException`，并支持点击通知一键返回；
+  - `MainViewModel` 接入引用计数管理，将 **图库队列、暗房后台升级 14-bit RAW、批量暗房出片、原分辨率导出** 全链路统一纳入前台保活；
+  - 「机身」页新增 **「后台防断流 · 电池策略白名单」** 实时状态检测与一键放行入口。
+
+## v7.9.1 全链路逻辑冲突深度修复（RAW 全尺度真线性 · 暗房优先避让调度 · 零漂移校准）
+- **14-bit RAW 全尺度真线性打通**：将放大检视（2800px）、分享（2400px）与内存保护降级（4096px）统一迁入 `nativeRenderRawFullTiled(..., maxLongEdge)` 14-bit 线性 ProPhoto 管线，完整保留手动色温、日光 85B Mired 校冷与 LibRaw Blend 高光重建（不再退化为 8-bit sRGB）。
+- **无感升级 / 切换胶片零曝光漂移**：`nativeRenderToBitmap` 在用户已调手动曝光或相纸亮度并触发重新校准时，先在中性基准（`EV=0 / print=1.0`）测算 `cached_cal` 再还原用户参数，彻底消除后台热切换真 RAW 或切换胶片卷时明暗被反手拉回的冲突；同时严格锁定「原始密度」模式绝不套用残留通透校准参数。
+- **暗房后台拉 RAW 优先 + 图库队列自动避让续传**：引入 `cameraTransferMutex` 与 `darkroomRawPriorityCount`，暗房触发后台升级 14-bit RAW 时图库队列在当前单张完成后自动短暂避让（通知栏零互刷闪烁），RAW 拉完立即自动续传剩余图库任务；同时修复取消队列误杀暗房传输、断连残留前台通知栏以及导入本地 RAW 误删 `.part` 缓存等并发边界冲突。
+- **交互细节同步修齐**：代理阶段点上一张/下一张保持 RAW 暗房流程；「原厂色」同步归零迫冲与 85B；切图立即清空旧「溢出」叠图；从 121 卷目录或暗房配方切卷时自动同步高亮对应胶片分类栏。

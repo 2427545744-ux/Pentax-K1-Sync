@@ -59,6 +59,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -622,7 +623,10 @@ private fun DarkroomLutWorkbenchTab(
     onJumpToPsGrade: () -> Unit
 ) {
     val spk = state.spektraParams
-    var filmCategory by remember { mutableStateOf(FilmCategory.COLOR_NEG) }
+    var filmCategory by remember { mutableStateOf(SpektraCatalog.findFilm(spk.filmStockId).category) }
+    LaunchedEffect(spk.filmStockId) {
+        filmCategory = SpektraCatalog.findFilm(spk.filmStockId).category
+    }
     var showSaveRecipeInput by remember { mutableStateOf(false) }
     var newRecipeName by remember { mutableStateOf("") }
     Column(
@@ -950,7 +954,7 @@ private fun DarkroomLutWorkbenchTab(
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = if (spk.tungsten85bActive) "日光 85B ✓" else "日光 85B 校正",
+                            text = if (spk.tungsten85bActive) "85B 校冷 ✓" else "日光 85B 校冷",
                             color = if (spk.tungsten85bActive) WarmAmber else InkPrimary,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold

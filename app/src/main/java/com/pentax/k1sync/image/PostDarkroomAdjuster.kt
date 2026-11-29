@@ -18,6 +18,7 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -506,6 +507,23 @@ enum class PsGradePreset(
  */
 object PostDarkroomAdjuster {
 
+    // Fast precomputed sRGB <-> Linear Light LUTs (zero per-pixel pow() overhead!)
+    private val SRGB8_TO_LINEAR = FloatArray(256) { i ->
+        val s = i / 255f
+        if (s <= 0.04045f) s / 12.92f else ((s + 0.055f) / 1.055f).pow(2.4f)
+    }
+
+    private const val LIN_LUT_MAX = 4095
+    private val LINEAR_TO_SRGB = FloatArray(LIN_LUT_MAX + 1) { i ->
+        val l = i.toFloat() / LIN_LUT_MAX.toFloat()
+        if (l <= 0.0031308f) 12.92f * l else (1.055f * l.pow(1f / 2.4f) - 0.055f).coerceIn(0f, 1f)
+    }
+
+    private inline fun fastLinearToSrgb(lin: Float): Float {
+        val c = lin.coerceIn(0f, 1f)
+        return LINEAR_TO_SRGB[(c * LIN_LUT_MAX + 0.5f).toInt().coerceIn(0, LIN_LUT_MAX)]
+    }
+
     /**
      * Builds a 256-entry smooth monotonic Fritsch-Carlson cubic Hermite LUT from 5 control points
      * at fixed x = [0.0, 0.25, 0.50, 0.75, 1.0]. Zero overshoot / ringing guaranteed!
@@ -671,9 +689,9 @@ object PostDarkroomAdjuster {
             val tempVal = tone.temperature.coerceIn(-1f, 1f)
             val tintVal = tone.tint.coerceIn(-1f, 1f)
             val doWb = tone.hasWhiteBalance
-            val wbR = (1f + tempVal * 0.20f + tintVal * 0.12f).coerceIn(0.60f, 1.45f)
-            val wbG = (1f - tintVal * 0.16f).coerceIn(0.65f, 1.38f)
-            val wbB = (1f - tempVal * 0.22f + tintVal * 0.10f).coerceIn(0.60f, 1.45f)
+            val wbR = exp(tempVal * 0.32f + tintVal * 0.16f).coerceIn(0.45f, 2.10f)
+            val wbG = exp(-tintVal * 0.20f).coerceIn(0.55f, 1.75f)
+            val wbB = exp(-tempVal * 0.36f + tintVal * 0.14f).coerceIn(0.42f, 2.20f)
 
             val doTone = tone.hasToneAdjust
             val doCurve = tone.hasToneCurve
@@ -779,31 +797,66 @@ object PostDarkroomAdjuster {
 
             fun transformPixelStages0to5(px: Int, tmpRgb: FloatArray): Int {
                 val a = px and 0xFF000000.toInt()
-                var r = ((px ushr 16) and 0xFF) * inv255
-                var g = ((px ushr 8) and 0xFF) * inv255
-                var b = (px and 0xFF) * inv255
+                val r8 = (px ushr 16) and 0xFF
+                val g8 = (px ushr 8) and 0xFF
+                val b8 = px and 0xFF
+                var r: Float
+                var g: Float
+                var b: Float
 
                 if (doWb) {
-                    val lumaWb = (0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 1f)
-                    applySetLum(
-                        (r * wbR).coerceIn(0f, 1f),
-                        (g * wbG).coerceIn(0f, 1f),
-                        (b * wbB).coerceIn(0f, 1f),
-                        lumaWb,
-                        tmpRgb
-                    )
-                    r = tmpRgb[0]; g = tmpRgb[1]; b = tmpRgb[2]
+                    // True Linear-Light White Balance with BT.709 luminance conservation & highlight roll-off
+                    // (keeps highlights silky neutral instead of hard-clipping yellow/cyan in gamma space!)
+                    val lr = SRGB8_TO_LINEAR[r8]
+                    val lg = SRGB8_TO_LINEAR[g8]
+                    val lb = SRGB8_TO_LINEAR[b8]
+                    val lum0 = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb
+                    if (lum0 > 1e-6f) {
+                        var nr = lr * wbR
+                        var ng = lg * wbG
+                        var nb = lb * wbB
+                        val lum1 = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb
+                        val sc = lum0 / lum1.coerceAtLeast(1e-6f)
+                        nr *= sc; ng *= sc; nb *= sc
+                        val maxLin = max(nr, max(ng, nb))
+                        if (maxLin > 1f) {
+                            val blend = ((1f - lum0) / (maxLin - lum0).coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
+                            nr = lum0 + (nr - lum0) * blend
+                            ng = lum0 + (ng - lum0) * blend
+                            nb = lum0 + (nb - lum0) * blend
+                        }
+                        r = fastLinearToSrgb(nr)
+                        g = fastLinearToSrgb(ng)
+                        b = fastLinearToSrgb(nb)
+                    } else {
+                        r = r8 * inv255; g = g8 * inv255; b = b8 * inv255
+                    }
+                } else {
+                    r = r8 * inv255
+                    g = g8 * inv255
+                    b = b8 * inv255
                 }
 
                 if (doTone) {
-                    val lumaIn = (0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 1f)
+                    val lumaIn = (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
                     val lumaIdx = (lumaIn * 255f + 0.5f).toInt().coerceIn(0, 255)
                     val lumaOut = toneLut[lumaIdx]
                     if (lumaIn > 0.002f) {
                         val ratio = (lumaOut / lumaIn).coerceIn(0.25f, 3.2f)
-                        r = (r * ratio).coerceIn(0f, 1f)
-                        g = (g * ratio).coerceIn(0f, 1f)
-                        b = (b * ratio).coerceIn(0f, 1f)
+                        var nr = r * ratio
+                        var ng = g * ratio
+                        var nb = b * ratio
+                        // Hue-preserving highlight roll-off: prevents saturated reds->yellow or blues->cyan on lift!
+                        val maxT = max(nr, max(ng, nb))
+                        if (maxT > 1f) {
+                            val blend = ((1f - lumaOut) / (maxT - lumaOut).coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
+                            nr = lumaOut + (nr - lumaOut) * blend
+                            ng = lumaOut + (ng - lumaOut) * blend
+                            nb = lumaOut + (nb - lumaOut) * blend
+                        }
+                        r = nr.coerceIn(0f, 1f)
+                        g = ng.coerceIn(0f, 1f)
+                        b = nb.coerceIn(0f, 1f)
                     } else if (lumaOut > lumaIn) {
                         val lift = lumaOut - lumaIn
                         r = (r + lift).coerceIn(0f, 1f)
@@ -824,7 +877,7 @@ object PostDarkroomAdjuster {
                 }
 
                 if (doCB) {
-                    val lumaOrig = (0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 1f)
+                    val lumaOrig = (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
                     val lIdx = (lumaOrig * 255f + 0.5f).toInt().coerceIn(0, 255)
                     val ws = shadowMaskLut[lIdx]; val wm = midMaskLut[lIdx]; val wh = highMaskLut[lIdx]
                     r = (r + ws * sR + wm * mR + wh * hR).coerceIn(0f, 1f)
@@ -837,7 +890,7 @@ object PostDarkroomAdjuster {
                 }
 
                 if (doBlend) {
-                    val lumaNow = (0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 1f)
+                    val lumaNow = (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
                     val lIdx = (lumaNow * 255f + 0.5f).toInt().coerceIn(0, 255)
                     val effAlpha = blendOp * blendRangeLut[lIdx]
                     if (effAlpha > 0.002f) {
@@ -879,7 +932,7 @@ object PostDarkroomAdjuster {
                             val ratio = ((g - b) / (r - b)).coerceIn(0f, 1f)
                             (1f - abs(ratio - 0.42f) * 2.1f).coerceIn(0f, 1f)
                         } else 0f
-                        val lumaD = 0.299f * r + 0.587f * g + 0.114f * b
+                        val lumaD = 0.2126f * r + 0.7152f * g + 0.0722f * b
                         val lumaGate = (4f * lumaD * (1f - lumaD)).coerceIn(0f, 1f)
                         val effSat = satD.pow(1.45f)
                         val darken = 1f - densityVal * 0.28f * effSat * (1f - 0.80f * skinProtD) * (0.35f + 0.65f * lumaGate)
@@ -891,7 +944,7 @@ object PostDarkroomAdjuster {
                 }
 
                 if (doVib || doSat) {
-                    val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                    val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
                     var mult = if (doSat) satMult else 1f
                     if (doVib) {
                         val maxC = max(r, max(g, b))
@@ -958,6 +1011,10 @@ object PostDarkroomAdjuster {
                                 if (wBlue > 0.005f) {
                                     hueDeg += blueHueShift * 32f * wBlue
                                     valC = (valC * (1f + blueLum * 0.34f * wBlue)).coerceIn(0f, 1f)
+                                    // Filmic polarizer effect: darkening sky blue subtly enriches sky purity instead of turning muddy gray
+                                    if (blueLum < -0.02f) {
+                                        satC = (satC * (1f + (-blueLum) * 0.20f * wBlue)).coerceIn(0f, 1f)
+                                    }
                                     modified = true
                                 }
                             }
@@ -1120,7 +1177,7 @@ object PostDarkroomAdjuster {
                                 val r = ((px ushr 16) and 0xFF) * inv255
                                 val g = ((px ushr 8) and 0xFF) * inv255
                                 val b = (px and 0xFF) * inv255
-                                stripLuma[idx] = 0.299f * r + 0.587f * g + 0.114f * b
+                                stripLuma[idx] = 0.2126f * r + 0.7152f * g + 0.0722f * b
                             }
                         }
                     }
@@ -1212,7 +1269,7 @@ object PostDarkroomAdjuster {
                                     if (falloff > 0.001f) {
                                         if (vignetteVal < 0f) {
                                             val strength = (-vignetteVal) * 0.72f * falloff * falloff
-                                            val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                                            val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
                                             val gain = (1f - strength * (1f - 0.28f * luma * luma)).coerceIn(0.18f, 1f)
                                             r *= gain; g *= gain; b *= gain
                                         } else {

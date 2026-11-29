@@ -331,7 +331,8 @@ bool decode_raw_fast_half_size(
     p.use_camera_wb = 1;
     p.use_auto_wb = 0;
     p.use_camera_matrix = 1;
-    p.highlight = 0;
+    // LibRaw Blend mode (2): recovers 1-1.5 EV of clipped single-channel highlights on K-1 14-bit sensor without magenta cast
+    p.highlight = 2;
 
     int st = raw->open_file(pathStr.c_str());
     if (st != LIBRAW_SUCCESS) { error = std::string("RAW open: ") + LibRaw::strerror(st); return false; }
@@ -472,7 +473,7 @@ jobject render_full_rgb_tiled(
 
         const uint32_t stridePx = res.row_stride_px >= W ? res.row_stride_px : W;
         DisplayToneCal smallCal{};
-        if (lockedGain > 0.1f && lockedGamma > 0.1f) {
+        if (displayCalibrate && lockedGain > 0.1f && lockedGamma > 0.1f) {
             smallCal.gain = lockedGain;
             smallCal.gamma = lockedGamma;
         } else if (displayCalibrate) {
@@ -493,8 +494,8 @@ jobject render_full_rgb_tiled(
 
     DisplayToneCal globalCal{};
     const bool needAutoExp = baseParams.at("auto_exposure").as_bool(false);
-    const bool hasLockedCal = (lockedGain > 0.1f && lockedGamma > 0.1f);
-    const bool hasPreviewTarget = (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
+    const bool hasLockedCal = displayCalibrate && (lockedGain > 0.1f && lockedGamma > 0.1f);
+    const bool hasPreviewTarget = displayCalibrate && (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
     if (hasLockedCal && !needAutoExp) {
         globalCal.gain = lockedGain;
         globalCal.gamma = lockedGamma;
@@ -905,8 +906,8 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
     DisplayToneCal globalCal{};
     const bool needAutoExp = baseParams.at("auto_exposure").as_bool(false);
     const bool wantCal = (displayCalibrate == JNI_TRUE);
-    const bool hasLockedCal = (lockedGain > 0.1f && lockedGamma > 0.1f);
-    const bool hasPreviewTarget = (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
+    const bool hasLockedCal = wantCal && (lockedGain > 0.1f && lockedGamma > 0.1f);
+    const bool hasPreviewTarget = wantCal && (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
 
     if (hasLockedCal && !needAutoExp) {
         globalCal.gain = lockedGain;
@@ -1096,6 +1097,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
     jboolean useCustomWb,
     jdouble tempKelvin,
     jdouble tint,
+    jint maxLongEdge,
     jstring jParamsJson,
     jboolean displayCalibrate,
     jfloat lockedGain,
@@ -1110,34 +1112,65 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
     const std::string pathStr = jstring_to_utf8(env, jFilePath);
     const std::string paramsIn = jstring_to_utf8(env, jParamsJson);
 
-    spk::io::DecodedRaw decoded;
+    std::vector<float> rgb;
+    uint32_t srcW = 0, srcH = 0;
     std::string err;
     bool ok = false;
-    if (useCustomWb == JNI_TRUE) {
-        std::array<float, 4> userMul{};
-        std::string wbErr;
-        if (compute_raw_wb_multipliers(pathStr, tempKelvin, tint, userMul, wbErr)) {
-            ok = spk::io::decode_raw_compatible(std::filesystem::path(pathStr), &userMul, decoded, err);
+
+    if (maxLongEdge > 0 && maxLongEdge <= 3200) {
+        // Fast 14-bit linear ProPhoto half-size decode (~3680px on K-1) preserving custom WB, 85B Mired & Blend highlights!
+        std::string modelName;
+        ok = decode_raw_fast_half_size(
+            pathStr, useCustomWb == JNI_TRUE, tempKelvin, tint,
+            rgb, srcW, srcH, modelName, err
+        );
+    } else {
+        spk::io::DecodedRaw decoded;
+        if (useCustomWb == JNI_TRUE) {
+            std::array<float, 4> userMul{};
+            std::string wbErr;
+            if (compute_raw_wb_multipliers(pathStr, tempKelvin, tint, userMul, wbErr)) {
+                ok = spk::io::decode_raw_compatible(std::filesystem::path(pathStr), &userMul, decoded, err);
+            } else {
+                ok = spk::io::decode_raw_compatible(std::filesystem::path(pathStr), decoded, err);
+            }
+        } else if (useHeadroom == JNI_TRUE) {
+            ok = spk::io::decode_raw_headroom(std::filesystem::path(pathStr), decoded, err);
+            if (!ok) { err.clear(); ok = spk::io::decode_raw_compatible(std::filesystem::path(pathStr), decoded, err); }
         } else {
             ok = spk::io::decode_raw_compatible(std::filesystem::path(pathStr), decoded, err);
         }
-    } else if (useHeadroom == JNI_TRUE) {
-        ok = spk::io::decode_raw_headroom(std::filesystem::path(pathStr), decoded, err);
-        if (!ok) { err.clear(); ok = spk::io::decode_raw_compatible(std::filesystem::path(pathStr), decoded, err); }
-    } else {
-        ok = spk::io::decode_raw_compatible(std::filesystem::path(pathStr), decoded, err);
+        if (ok) {
+            srcW = decoded.width;
+            srcH = decoded.height;
+            rgb = std::move(decoded.rgb);
+        }
     }
 
-    if (!ok || decoded.width == 0 || decoded.height == 0 || decoded.rgb.empty()) {
-        g_last_error = "LibRaw 全尺寸解码失败: " + err;
+    if (!ok || srcW == 0 || srcH == 0 || rgb.empty()) {
+        g_last_error = "LibRaw 14-bit 解码失败: " + err;
         return nullptr;
+    }
+
+    std::vector<float> scaledRgb;
+    const float* renderPtr = rgb.data();
+    uint32_t renderW = srcW, renderH = srcH;
+    if (maxLongEdge > 0 && std::max(srcW, srcH) > static_cast<uint32_t>(maxLongEdge)) {
+        downsample_rgb(rgb.data(), srcW, srcH, static_cast<uint32_t>(maxLongEdge), scaledRgb, renderW, renderH);
+        renderPtr = scaledRgb.data();
+        rgb.clear();
+        rgb.shrink_to_fit();
     }
 
     float rawRefP50 = 0.46f, rawRefP98 = 0.94f;
     if (displayCalibrate == JNI_TRUE) {
-        compute_prophoto_linear_srgb_stats(decoded.rgb.data(), decoded.width, decoded.height, rawRefP50, rawRefP98);
+        compute_prophoto_linear_srgb_stats(renderPtr, renderW, renderH, rawRefP50, rawRefP98);
     }
-    return render_full_rgb_tiled(env, decoded.rgb.data(), decoded.width, decoded.height, true, paramsIn, displayCalibrate == JNI_TRUE, true, rawRefP50, rawRefP98, lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98);
+    return render_full_rgb_tiled(
+        env, renderPtr, renderW, renderH, true, paramsIn,
+        displayCalibrate == JNI_TRUE, true, rawRefP50, rawRefP98,
+        lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98
+    );
 }
 
 JNIEXPORT jstring JNICALL
@@ -1227,7 +1260,8 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeGetSessionDisplayCal(
 
 JNIEXPORT jobject JNICALL
 Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderToBitmap(
-    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring jTier, jboolean reprintOnly, jboolean displayCalibrate, jboolean resetCal
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring jTier, jboolean reprintOnly,
+    jboolean displayCalibrate, jboolean resetCal, jstring jNeutralCalJson, jstring jRestoreParamsJson
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     g_last_error.clear();
@@ -1235,8 +1269,39 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderToBitmap(
     if (!holder || !holder->session) { g_last_error = "无效的暗房会话"; return nullptr; }
 
     const std::string tier = jstring_to_utf8(env, jTier);
+    const std::string neutralCalJson = jstring_to_utf8(env, jNeutralCalJson);
+    const std::string restoreParamsJson = jstring_to_utf8(env, jRestoreParamsJson);
+
+    // If re-calibrating a film/paper baseline while user ALREADY has manual EV or printBrightness,
+    // measure `cached_cal` on neutral exposure FIRST, then restore user params so user shifts are 100% preserved!
+    bool effectiveReprintOnly = (reprintOnly == JNI_TRUE);
+    bool calComputedOnNeutral = false;
+    if (displayCalibrate == JNI_TRUE && (!holder->cal_valid || resetCal == JNI_TRUE) &&
+        !neutralCalJson.empty() && !restoreParamsJson.empty()) {
+        char* rep1 = nullptr;
+        if (spk_set_params(holder->session, neutralCalJson.c_str(), &rep1) == SPK_OK) {
+            spk_result calRes{};
+            if (spk_render(holder->session, tier.c_str(), &calRes) == SPK_OK &&
+                calRes.rgba16 && calRes.width > 0 && calRes.height > 0) {
+                const uint32_t cStride = calRes.row_stride_px >= calRes.width ? calRes.row_stride_px : calRes.width;
+                float op50 = 0.45f, op98 = 0.92f;
+                compute_rgba16_luma_stats(calRes.rgba16, calRes.width, calRes.height, cStride, op50, op98);
+                holder->cached_cal = solve_display_tone_cal(holder->has_ref_stats, holder->ref_p50, holder->ref_p98, op50, op98);
+                holder->cal_valid = true;
+                calComputedOnNeutral = true;
+            }
+            spk_result_free(&calRes);
+        }
+        if (rep1) spk_string_free(rep1);
+
+        char* rep2 = nullptr;
+        spk_set_params(holder->session, restoreParamsJson.c_str(), &rep2);
+        if (rep2) spk_string_free(rep2);
+        effectiveReprintOnly = false;
+    }
+
     spk_result res{};
-    const spk_status st = (reprintOnly == JNI_TRUE)
+    const spk_status st = effectiveReprintOnly
         ? spk_reprint(holder->session, tier.c_str(), &res)
         : spk_render(holder->session, tier.c_str(), &res);
 
@@ -1262,14 +1327,14 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderToBitmap(
     const uint32_t stridePx = res.row_stride_px >= res.width ? res.row_stride_px : res.width;
     DisplayToneCal activeCal{};
     if (displayCalibrate == JNI_TRUE) {
-        if (!holder->cal_valid || resetCal == JNI_TRUE) {
+        if (!calComputedOnNeutral && (!holder->cal_valid || resetCal == JNI_TRUE)) {
             float op50 = 0.45f, op98 = 0.92f;
             compute_rgba16_luma_stats(res.rgba16, res.width, res.height, stridePx, op50, op98);
             holder->cached_cal = solve_display_tone_cal(holder->has_ref_stats, holder->ref_p50, holder->ref_p98, op50, op98);
             holder->cal_valid = true;
         }
         activeCal = holder->cached_cal;
-    } else if (resetCal == JNI_TRUE) {
+    } else {
         holder->cal_valid = false;
     }
     auto* dstBase = static_cast<uint8_t*>(dstPixels);

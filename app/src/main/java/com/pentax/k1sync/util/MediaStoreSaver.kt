@@ -224,7 +224,7 @@ object MediaStoreSaver {
                 ei.setAttribute(ExifInterface.TAG_MAKE, "RICOH IMAGING COMPANY, LTD.")
             }
             ei.setAttribute(ExifInterface.TAG_MODEL, model)
-            ei.setAttribute(ExifInterface.TAG_SOFTWARE, "Pentax Lab v7.8.2")
+            ei.setAttribute(ExifInterface.TAG_SOFTWARE, "Pentax Lab v7.9.1")
             ei.setAttribute(ExifInterface.TAG_COLOR_SPACE, "1")
             if (artist.isNotBlank()) {
                 ei.setAttribute(ExifInterface.TAG_ARTIST, artist.trim())

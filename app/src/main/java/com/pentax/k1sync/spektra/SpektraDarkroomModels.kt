@@ -179,12 +179,13 @@ data class SpektraDarkroomParams(
         }
         obj.put("scan_film", scanFilm)
         obj.put("film_format_mm", filmFormat.widthMm.toDouble())
-        // Push/Pull chemistry coupling: pushing (+1/+2) extends development -> boosts contrast, DIR coupling, and grain;
-        // pulling (-1) shortens development -> softer contrast and finer grain.
+        // Realistic darkroom Push/Pull photochemistry:
+        // Pushing (+1/+2) extends tank development -> steeper H&D contrast, richer grain & DIR coupling WITHOUT overexposing midtones;
+        // Pulling (-1) shortens development -> softer highlights/contrast and noticeably finer grain.
         val pushF = pushPullStops.coerceIn(-1, 2).toFloat()
-        val effExposureEv = (exposureCompEv + pushF * 0.30f).coerceIn(-5.0f, 5.0f)
-        val effDirAmount = (dirCouplersAmount * (1.0f + pushF * 0.14f)).coerceIn(0f, 1.6f)
-        val effGrainAmount = (grainAmount * (1.0f + pushF * 0.20f)).coerceIn(0.15f, 2.0f)
+        val effExposureEv = (exposureCompEv + pushF * 0.08f).coerceIn(-5.0f, 5.0f)
+        val effDirAmount = (dirCouplersAmount * (1.0f + pushF * 0.10f)).coerceIn(0f, 1.6f)
+        val effGrainAmount = (grainAmount * (1.0f + pushF * 0.18f)).coerceIn(0.15f, 2.0f)
         obj.put("exposure_compensation_ev", effExposureEv.toDouble())
         obj.put("auto_exposure", autoExposure)
         obj.put("camera_filter", cameraFilter.apiName)
