@@ -1,4 +1,4 @@
-# Pentax Lab v7.8.1
+# Pentax Lab v7.8.2
 
 专为 **PENTAX K-1（一代）** 打造的原生 Android 图传、无线遥控与 SpektraLab 81 波长物理暗房客户端（Kotlin + Jetpack Compose + C++20 JNI + Vulkan Compute + LibRaw 0.22.2）。
 
@@ -189,3 +189,7 @@
   - `WatermarkScreen.kt` 补齐预览区 **`溢出`** 按钮、红蓝过曝/欠曝叠加渲染，以及后台 RAW 升级胶囊的防重叠定位；
   - `PostDarkroomAdjuster.kt` 补齐 `PostToneConfig.isIdentity` 对 `colorDensity` 的判断，以及 `whites / blacks / colorDensity` 的 JSON 配方持久化；
   - `SpektraDarkroomModels.kt` 补齐 `displayToneCalibrate / pushPullStops / tungsten85bActive` 的暗房配方持久化。
+
+## v7.8.2 修复 Kotlin 2.0 编译器内部错误（MethodTooLargeException / ICE）
+- **模块化拆分 `WatermarkScreen.kt`**：将原 1,433 行、超 100KB 的单体 `WatermarkScreen()` 拆分为 7 个职责清晰、均小于 380 行的独立 `@Composable` 子组件（`WatermarkScreen`、`DarkroomLutWorkbenchTab`、`DarkroomAdvancedSection`、`CropStraightenWorkbenchTab`、`WatermarkTemplatesWorkbenchTab`、`WatermarkAppearanceWorkbenchTab`、`LensExifWorkbenchTab`），彻底消除 Jetpack Compose 编译器生成字节码超 JVM 64KB 单方法硬上限导致的 `Internal compiler error`。
+- **消除协程内联 Lambda 提前返回隐患（`MainViewModel.kt`）**：将后台 RAW 流式下载回调的 `streamRes.onSuccess { ... return@onSuccess }` 重写为标准非内联 `if/else` 结构，避免 Kotlin 2.0 K2 协程状态机降级异常；同步将 Gradle 守护进程堆上限提升至 `4096m`。

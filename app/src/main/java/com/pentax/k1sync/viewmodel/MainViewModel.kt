@@ -1562,7 +1562,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     exitExclusiveTransferMode()
                 }
 
-                streamRes.onSuccess {
+                if (streamRes.isSuccess) {
                     if (finalFile.exists()) finalFile.delete()
                     if (!partFile.renameTo(finalFile)) {
                         partFile.copyTo(finalFile, overwrite = true)
@@ -1579,15 +1579,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     if (!hadProxy) {
                         openRawFileIntoStudio(finalFile, rawPhoto.file, parsedExif, sourceCamPhoto = photo)
-                        return@onSuccess
+                    } else {
+                        val curSt = _watermarkState.value
+                        if (curSt.pendingRawPhoto?.uniqueId == rawPhoto.uniqueId) {
+                            upgradeProxyToRealRaw(finalFile, rawPhoto.file, parsedExif, photo)
+                        }
                     }
-
-                    // Check if user is still editing this exact proxy photo; if so, hot-swap silently keeping ALL edits!
-                    val curSt = _watermarkState.value
-                    if (curSt.pendingRawPhoto?.uniqueId == rawPhoto.uniqueId) {
-                        upgradeProxyToRealRaw(finalFile, rawPhoto.file, parsedExif, photo)
-                    }
-                }.onFailure { err ->
+                } else {
+                    val err = streamRes.exceptionOrNull()
                     try { partFile.delete() } catch (_: Exception) {}
                     _watermarkState.update { st ->
                         if (st.pendingRawPhoto?.uniqueId == rawPhoto.uniqueId || !hadProxy) {
@@ -1599,7 +1598,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         } else st
                     }
-                    showToast(if (hadProxy) "后台拉取真 RAW 中断（可继续基于代理图修图）" else "拉取 K-1 RAW 失败: ${err.localizedMessage}")
+                    showToast(if (hadProxy) "后台拉取真 RAW 中断（可继续基于代理图修图）" else "拉取 K-1 RAW 失败: ${err?.localizedMessage ?: "传输异常"}")
                 }
             }
         }
