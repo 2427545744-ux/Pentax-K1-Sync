@@ -811,9 +811,9 @@ private fun RemoteShotModePanel(
     manualLens: Boolean,
     shotMode: RemoteShotMode,
     focusHud: com.pentax.k1sync.viewmodel.TouchFocusHudState,
-    aebState: com.pentax.k1sync.viewmodel.AebBracketingState,
-    intervalState: com.pentax.k1sync.viewmodel.IntervalometerState,
-    bulbState: com.pentax.k1sync.viewmodel.BulbTimerState,
+    aebState: com.pentax.k1sync.viewmodel.AebState,
+    intervalState: com.pentax.k1sync.viewmodel.IntervalState,
+    bulbState: com.pentax.k1sync.viewmodel.BulbState,
     zoomLevel: Float,
     onCycleZoom: () -> Unit,
     viewModel: MainViewModel
