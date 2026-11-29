@@ -29,11 +29,28 @@ std::mutex g_engine_mutex;
 spk_engine* g_engine = nullptr;
 std::string g_last_error;
 
-struct DisplayToneCal {
+struct StaticSurroundCal {
     float gain = 1.0f;
     float gamma = 1.0f;
-    bool active() const { return std::abs(gain - 1.0f) > 0.003f || std::abs(gamma - 1.0f) > 0.003f; }
+    bool active() const { return std::abs(gain - 1.0f) > 0.002f || std::abs(gamma - 1.0f) > 0.002f; }
 };
+
+/**
+ * Deterministic, content-independent Viewing-Surround Adaptation (Dark-Room Projection -> Phone OLED):
+ *   0 = Raw Optical Density (strictly identity)
+ *   1 = Direct Film Scan    (gamma 0.95, gain 1.02)
+ *   2 = Enlarger Print      (gamma 0.90, gain 1.04)
+ *   3 = Slide / Cinema 2383 (gamma 0.84, gain 1.06)
+ * Executes the EXACT same pixel formula across Preview, Share, HD Inspect, Batch, and 36.4MP Export.
+ */
+inline StaticSurroundCal make_static_surround_cal(int surroundMode) {
+    switch (surroundMode) {
+        case 1: return StaticSurroundCal{1.02f, 0.95f};
+        case 2: return StaticSurroundCal{1.04f, 0.90f};
+        case 3: return StaticSurroundCal{1.06f, 0.84f};
+        default: return StaticSurroundCal{1.00f, 1.00f};
+    }
+}
 
 struct SessionHolder {
     spk_session* session = nullptr;
@@ -42,16 +59,13 @@ struct SessionHolder {
     bool is_raw = false;
     bool is_half_size = false;
     std::string camera_model;
-    float ref_p50 = 0.46f;
-    float ref_p98 = 0.94f;
-    bool has_ref_stats = false;
-    bool cal_valid = false;
-    DisplayToneCal cached_cal{};
-    float last_preview_p50 = 0.0f;
-    float last_preview_p98 = 0.0f;
-    float last_raw_p50 = 0.0f;
-    float last_raw_p98 = 0.0f;
-    bool has_preview_stats = false;
+};
+
+struct LeakDeltaOverlay {
+    std::vector<float> rgb; // calW * calH * 3 in [0..1] additive veil
+    uint32_t w = 0;
+    uint32_t h = 0;
+    bool active() const { return !rgb.empty() && w >= 2 && h >= 2; }
 };
 
 std::string jstring_to_utf8(JNIEnv* env, jstring s) {
@@ -77,98 +91,41 @@ jobject create_argb8888_bitmap(JNIEnv* env, uint32_t w, uint32_t h) {
 }
 
 inline uint8_t linear_to_srgb8(float v) {
-    float c = std::clamp(v, 0.0f, 1.0f);
-    float s = (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
-    int q = static_cast<int>(s * 255.0f + 0.5f);
+    const float c = std::clamp(v, 0.0f, 1.0f);
+    const float s = (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+    const int q = static_cast<int>(s * 255.0f + 0.5f);
     return static_cast<uint8_t>(std::clamp(q, 0, 255));
 }
 
 inline float soft_shoulder_f(float x) {
-    if (x <= 0.88f) return x;
-    const float over = x - 0.88f;
-    return 0.88f + 0.12f * (over / (over + 0.12f));
+    if (x <= 0.90f) return x;
+    const float over = x - 0.90f;
+    return 0.90f + 0.10f * (over / (over + 0.10f));
 }
 
-/**
- * True CIECAM-style Viewing-Surround Adaptation curve (Dark-Surround Projection -> Phone OLED Display):
- * Applies pure monotonic power adaptation `pow(l, gamma) * gain` with soft highlight shoulder above 0.88.
- * Zero shadow dead-zone so crushed 16-bit shadows from Slide (Velvia/Provia) and Cinema Print (Kodak 2383)
- * decompress smoothly back into rich midtones without a spiky left pile or hollow midtone valley!
- */
-inline float eval_display_cal_luma(float l, const DisplayToneCal& cal) {
+inline float eval_surround_luma(float l, const StaticSurroundCal& cal) {
     if (l <= 1e-6f) return 0.0f;
     const float base = (std::abs(cal.gamma - 1.0f) > 0.002f) ? std::pow(std::clamp(l, 0.0f, 1.0f), cal.gamma) : l;
     return std::clamp(soft_shoulder_f(base * cal.gain), 0.0f, 1.0f);
 }
 
-void compute_hist_percentiles(const std::array<uint64_t, 256>& hist, uint64_t total, float& outP50, float& outP98) {
-    if (total == 0) { outP50 = 0.45f; outP98 = 0.92f; return; }
+void compute_hist_p50(const std::array<uint64_t, 256>& hist, uint64_t total, float& outP50) {
+    if (total == 0) { outP50 = 0.45f; return; }
     const uint64_t t50 = (total * 50ULL) / 100ULL;
-    const uint64_t t98 = (total * 98ULL) / 100ULL;
     uint64_t acc = 0;
-    int b50 = 115, b98 = 235;
-    bool got50 = false, got98 = false;
     for (int i = 0; i < 256; ++i) {
         acc += hist[static_cast<size_t>(i)];
-        if (!got50 && acc >= t50) { b50 = i; got50 = true; }
-        if (!got98 && acc >= t98) { b98 = i; got98 = true; break; }
-    }
-    outP50 = static_cast<float>(b50) / 255.0f;
-    outP98 = static_cast<float>(b98) / 255.0f;
-}
-
-void compute_prophoto_linear_srgb_stats(
-    const float* rgb, uint32_t w, uint32_t h,
-    float& outP50, float& outP98
-) {
-    constexpr float M[9] = {
-         2.0341930f, -0.7274200f, -0.3067660f,
-        -0.2288270f,  1.2317500f, -0.0029220f,
-        -0.0085650f, -0.1532730f,  1.1618390f
-    };
-    std::array<uint64_t, 256> hist{};
-    uint64_t total = 0;
-    const uint32_t stepY = std::max(1u, h / 256u);
-    const uint32_t stepX = std::max(1u, w / 256u);
-    for (uint32_t y = 0; y < h; y += stepY) {
-        for (uint32_t x = 0; x < w; x += stepX) {
-            const float* src = rgb + (static_cast<size_t>(y) * w + x) * 3u;
-            const float r = M[0] * src[0] + M[1] * src[1] + M[2] * src[2];
-            const float g = M[3] * src[0] + M[4] * src[1] + M[5] * src[2];
-            const float b = M[6] * src[0] + M[7] * src[1] + M[8] * src[2];
-            const uint8_t r8 = linear_to_srgb8(r);
-            const uint8_t g8 = linear_to_srgb8(g);
-            const uint8_t b8 = linear_to_srgb8(b);
-            const uint32_t lum = (77u * r8 + 150u * g8 + 29u * b8) >> 8;
-            hist[std::min(255u, lum)]++;
-            total++;
+        if (acc >= t50) {
+            outP50 = static_cast<float>(i) / 255.0f;
+            return;
         }
     }
-    compute_hist_percentiles(hist, total, outP50, outP98);
+    outP50 = 0.45f;
 }
 
-void compute_rgba8_luma_stats(
-    const uint8_t* base, uint32_t w, uint32_t h, uint32_t stride,
-    float& outP50, float& outP98
-) {
-    std::array<uint64_t, 256> hist{};
-    uint64_t total = 0;
-    const uint32_t stepY = std::max(1u, h / 256u);
-    const uint32_t stepX = std::max(1u, w / 256u);
-    for (uint32_t y = 0; y < h; y += stepY) {
-        const uint8_t* row = base + static_cast<size_t>(y) * stride;
-        for (uint32_t x = 0; x < w; x += stepX) {
-            const uint32_t lum = (77u * row[4u * x] + 150u * row[4u * x + 1] + 29u * row[4u * x + 2]) >> 8;
-            hist[std::min(255u, lum)]++;
-            total++;
-        }
-    }
-    compute_hist_percentiles(hist, total, outP50, outP98);
-}
-
-void compute_rgba16_luma_stats(
-    const uint16_t* rgba16, uint32_t w, uint32_t h, uint32_t stridePx,
-    float& outP50, float& outP98
+// Unified BT.709 integer luminance weights: (54*R + 183*G + 19*B) >> 8
+void compute_rgba16_p50_bt709(
+    const uint16_t* rgba16, uint32_t w, uint32_t h, uint32_t stridePx, float& outP50
 ) {
     std::array<uint64_t, 256> hist{};
     uint64_t total = 0;
@@ -180,68 +137,25 @@ void compute_rgba16_luma_stats(
             const uint32_t r8 = row[4u * x] >> 8;
             const uint32_t g8 = row[4u * x + 1] >> 8;
             const uint32_t b8 = row[4u * x + 2] >> 8;
-            const uint32_t lum = (77u * r8 + 150u * g8 + 29u * b8) >> 8;
+            const uint32_t lum = (54u * r8 + 183u * g8 + 19u * b8) >> 8;
             hist[std::min(255u, lum)]++;
             total++;
         }
     }
-    compute_hist_percentiles(hist, total, outP50, outP98);
-}
-
-DisplayToneCal solve_display_tone_cal(
-    bool hasRefStats, float refP50, float refP98,
-    float outP50, float outP98
-) {
-    DisplayToneCal cal{};
-    if (outP98 <= 0.14f) return cal;
-
-    const float targetP98 = hasRefStats
-        ? std::clamp(refP98, 0.42f, 0.96f)
-        : (outP98 > 0.45f ? 0.94f : std::min(0.90f, outP98 * 1.18f));
-    const float targetP50 = hasRefStats
-        ? std::clamp(refP50, 0.14f, 0.62f)
-        : (outP50 > 0.08f ? 0.45f : outP50);
-
-    // Solve viewing-surround gamma jointly on normalized median ratio `(outP50 / outP98)^gamma -> rGoal`
-    // Blends 85% toward original photo balance while preserving 15% of each film's authentic contrast character!
-    const float rOut = std::clamp(outP50 / std::max(0.05f, outP98), 0.04f, 0.92f);
-    const float rTgt = std::clamp(targetP50 / std::max(0.10f, targetP98), 0.08f, 0.85f);
-    const float rGoal = rOut * 0.15f + rTgt * 0.85f;
-
-    if (rOut < rGoal * 0.98f) {
-        const float rawGamma = std::log(rGoal) / std::log(rOut);
-        cal.gamma = std::clamp(rawGamma, 0.54f, 1.0f);
-    }
-
-    const float y98Base = std::pow(std::clamp(outP98, 0.05f, 1.0f), cal.gamma);
-    if (y98Base < targetP98) {
-        cal.gain = std::clamp(targetP98 / std::max(0.15f, y98Base), 1.0f, 1.48f);
-    }
-    return cal;
-}
-
-DisplayToneCal solve_exact_preview_match_cal(
-    float proxyP50, float proxyP98,
-    float previewP50, float previewP98
-) {
-    DisplayToneCal cal{};
-    if (proxyP98 <= 0.06f || previewP98 <= 0.06f) return cal;
-    const float rProxy = std::clamp(proxyP50 / std::max(0.05f, proxyP98), 0.04f, 0.94f);
-    const float rPrev  = std::clamp(previewP50 / std::max(0.05f, previewP98), 0.04f, 0.94f);
-    if (rProxy > 0.04f && rProxy < 0.94f && std::abs(rProxy - rPrev) > 0.008f) {
-        const float rawGamma = std::log(rPrev) / std::log(rProxy);
-        cal.gamma = std::clamp(rawGamma, 0.50f, 1.45f);
-    }
-    const float y98Base = std::pow(std::clamp(proxyP98, 0.05f, 1.0f), cal.gamma);
-    const float rawGain = previewP98 / std::max(0.08f, y98Base);
-    cal.gain = std::clamp(rawGain, 0.62f, 1.65f);
-    return cal;
+    compute_hist_p50(hist, total, outP50);
 }
 
 inline void write_rgba16_row_to_argb8888(
-    const uint16_t* srcRow, uint8_t* dstRow, uint32_t width, const DisplayToneCal& cal
+    const uint16_t* srcRow,
+    uint8_t* dstRow,
+    uint32_t width,
+    const StaticSurroundCal& cal,
+    const LeakDeltaOverlay* leak = nullptr,
+    uint32_t globalY = 0,
+    uint32_t fullH = 1
 ) {
-    if (!cal.active()) {
+    const bool hasLeak = (leak != nullptr && leak->active());
+    if (!cal.active() && !hasLeak) {
         for (uint32_t x = 0; x < width; ++x) {
             dstRow[4u * x]     = static_cast<uint8_t>((static_cast<uint32_t>(srcRow[4u * x])     * 255u + 32767u) / 65535u);
             dstRow[4u * x + 1] = static_cast<uint8_t>((static_cast<uint32_t>(srcRow[4u * x + 1]) * 255u + 32767u) / 65535u);
@@ -251,26 +165,68 @@ inline void write_rgba16_row_to_argb8888(
         return;
     }
 
+    float fy = 0.0f;
+    uint32_t ly0 = 0, ly1 = 0;
+    float wy = 0.0f;
+    uint32_t lw = 1;
+    if (hasLeak) {
+        lw = leak->w;
+        const uint32_t lh = leak->h;
+        fy = (fullH > 1u) ? (static_cast<float>(globalY) * static_cast<float>(lh - 1u) / static_cast<float>(fullH - 1u)) : 0.0f;
+        ly0 = std::min(lh - 1u, static_cast<uint32_t>(fy));
+        ly1 = std::min(lh - 1u, ly0 + 1u);
+        wy = fy - static_cast<float>(ly0);
+    }
+
     constexpr float inv65535 = 1.0f / 65535.0f;
+    const float xScale = (hasLeak && width > 1u)
+        ? (static_cast<float>(lw - 1u) / static_cast<float>(width - 1u))
+        : 0.0f;
+
     for (uint32_t x = 0; x < width; ++x) {
-        const float r = static_cast<float>(srcRow[4u * x])     * inv65535;
-        const float g = static_cast<float>(srcRow[4u * x + 1]) * inv65535;
-        const float b = static_cast<float>(srcRow[4u * x + 2]) * inv65535;
-        const float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+        float r = static_cast<float>(srcRow[4u * x])     * inv65535;
+        float g = static_cast<float>(srcRow[4u * x + 1]) * inv65535;
+        float b = static_cast<float>(srcRow[4u * x + 2]) * inv65535;
+
+        if (hasLeak) {
+            const float fx = static_cast<float>(x) * xScale;
+            const uint32_t lx0 = std::min(lw - 1u, static_cast<uint32_t>(fx));
+            const uint32_t lx1 = std::min(lw - 1u, lx0 + 1u);
+            const float wx = fx - static_cast<float>(lx0);
+            const size_t i00 = (static_cast<size_t>(ly0) * lw + lx0) * 3u;
+            const size_t i10 = (static_cast<size_t>(ly0) * lw + lx1) * 3u;
+            const size_t i01 = (static_cast<size_t>(ly1) * lw + lx0) * 3u;
+            const size_t i11 = (static_cast<size_t>(ly1) * lw + lx1) * 3u;
+            const float w00 = (1.0f - wx) * (1.0f - wy);
+            const float w10 = wx * (1.0f - wy);
+            const float w01 = (1.0f - wx) * wy;
+            const float w11 = wx * wy;
+            const float dr = leak->rgb[i00] * w00 + leak->rgb[i10] * w10 + leak->rgb[i01] * w01 + leak->rgb[i11] * w11;
+            const float dg = leak->rgb[i00 + 1] * w00 + leak->rgb[i10 + 1] * w10 + leak->rgb[i01 + 1] * w01 + leak->rgb[i11 + 1] * w11;
+            const float db = leak->rgb[i00 + 2] * w00 + leak->rgb[i10 + 2] * w10 + leak->rgb[i01 + 2] * w01 + leak->rgb[i11 + 2] * w11;
+            r = std::clamp(r + dr, 0.0f, 1.0f);
+            g = std::clamp(g + dg, 0.0f, 1.0f);
+            b = std::clamp(b + db, 0.0f, 1.0f);
+        }
+
         float ro = r, go = g, bo = b;
-        if (lum > 1e-5f) {
-            const float targetL = eval_display_cal_luma(lum, cal);
-            const float scale = targetL / lum;
-            ro = r * scale;
-            go = g * scale;
-            bo = b * scale;
-            const float maxC = std::max(ro, std::max(go, bo));
-            if (maxC > 1.0f) {
-                const float denom = std::max(1e-5f, maxC - targetL);
-                const float blend = std::clamp((1.0f - targetL) / denom, 0.0f, 1.0f);
-                ro = targetL + (ro - targetL) * blend;
-                go = targetL + (go - targetL) * blend;
-                bo = targetL + (bo - targetL) * blend;
+        if (cal.active()) {
+            // Unified BT.709 luminance with hue-preserving highlight roll-off
+            const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            if (lum > 1e-5f) {
+                const float targetL = eval_surround_luma(lum, cal);
+                const float scale = targetL / lum;
+                ro = r * scale;
+                go = g * scale;
+                bo = b * scale;
+                const float maxC = std::max(ro, std::max(go, bo));
+                if (maxC > 1.0f) {
+                    const float denom = std::max(1e-5f, maxC - targetL);
+                    const float blend = std::clamp((1.0f - targetL) / denom, 0.0f, 1.0f);
+                    ro = targetL + (ro - targetL) * blend;
+                    go = targetL + (go - targetL) * blend;
+                    bo = targetL + (bo - targetL) * blend;
+                }
             }
         }
         dstRow[4u * x]     = static_cast<uint8_t>(std::clamp(static_cast<int>(ro * 255.0f + 0.5f), 0, 255));
@@ -334,7 +290,6 @@ bool decode_raw_fast_half_size(
     p.use_auto_wb = 0;
     p.use_camera_matrix = 1;
     // Strictly match upstream spk::io::decode_raw_compatible (p.highlight = 0 -> dmin WB scaling)
-    // so half-size RAW preview and 36.4MP full-res RAW export share the EXACT same linear exposure baseline!
     p.highlight = 0;
 
     int st = raw->open_file(pathStr.c_str());
@@ -385,74 +340,57 @@ bool compute_raw_wb_multipliers(
 ) {
     auto raw = std::make_unique<LibRaw>(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
     int st = raw->open_file(pathStr.c_str());
-    if (st != LIBRAW_SUCCESS) { error = LibRaw::strerror(st); return false; }
+    if (st != LIBRAW_SUCCESS) { error = std::string("WB open: ") + LibRaw::strerror(st); return false; }
     return spkhost::multipliers_for(*raw, tempKelvin, tint, outMul, error);
 }
 
 void downsample_rgb(
-    const float* src, uint32_t srcW, uint32_t srcH,
-    uint32_t maxEdge,
-    std::vector<float>& outRgb, uint32_t& outW, uint32_t& outH
+    const float* src, uint32_t srcW, uint32_t srcH, uint32_t maxLongEdge,
+    std::vector<float>& dst, uint32_t& dstW, uint32_t& dstH
 ) {
     const uint32_t longest = std::max(srcW, srcH);
-    const double scale = (longest > maxEdge) ? (double(maxEdge) / double(longest)) : 1.0;
-    outW = std::max(16u, static_cast<uint32_t>(std::lround(srcW * scale)));
-    outH = std::max(16u, static_cast<uint32_t>(std::lround(srcH * scale)));
-    outRgb.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 3u);
-    for (uint32_t y = 0; y < outH; ++y) {
-        const uint32_t sy = std::min(srcH - 1u, static_cast<uint32_t>((uint64_t(y) * srcH) / outH));
-        for (uint32_t x = 0; x < outW; ++x) {
-            const uint32_t sx = std::min(srcW - 1u, static_cast<uint32_t>((uint64_t(x) * srcW) / outW));
-            const float* s = src + (static_cast<size_t>(sy) * srcW + sx) * 3u;
-            float* d = outRgb.data() + (static_cast<size_t>(y) * outW + x) * 3u;
-            d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+    if (longest <= maxLongEdge) {
+        dstW = srcW; dstH = srcH;
+        dst.assign(src, src + static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 3u);
+        return;
+    }
+    const double scale = static_cast<double>(maxLongEdge) / static_cast<double>(longest);
+    dstW = std::max(16u, static_cast<uint32_t>(std::lround(srcW * scale)));
+    dstH = std::max(16u, static_cast<uint32_t>(std::lround(srcH * scale)));
+    dst.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 3u);
+    for (uint32_t y = 0; y < dstH; ++y) {
+        const uint32_t sy = std::min(srcH - 1u, static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / dstH));
+        const float* sRow = src + static_cast<size_t>(sy) * srcW * 3u;
+        float* dRow = dst.data() + static_cast<size_t>(y) * dstW * 3u;
+        for (uint32_t x = 0; x < dstW; ++x) {
+            const uint32_t sx = std::min(srcW - 1u, static_cast<uint32_t>((static_cast<uint64_t>(x) * srcW) / dstW));
+            dRow[3u * x]     = sRow[3u * sx];
+            dRow[3u * x + 1] = sRow[3u * sx + 1];
+            dRow[3u * x + 2] = sRow[3u * sx + 2];
         }
     }
 }
 
 /**
- * Overlapped-band full-resolution Vulkan renderer (supports 100% native 36.4MP 7360x4912+ with ZERO downscaling!).
- * Every GPU pass is kept strictly <= 5.5 MP (<= 66 MB float32, < 22,000 1D workgroups) so mobile Vulkan
- * GPUs never hit 128 MiB SSBO limits, 65535 2D workgroup folding bugs, or IIR watchdog timeouts.
+ * Prepares deterministic multi-band parameters ONLY for > 5.5MP tiled exports:
+ * 1. If `auto_exposure == true`: locks a single global `exposure_compensation_ev` (preserving push/pull EV offset!)
+ *    matching whole-frame `auto_exposure = true` on a 1024px proxy so bands join seamlessly with exact preview parity.
+ * 2. If `leak_kind != "off"`: captures the smooth full-frame light-leak delta on the 1024px proxy so 36.4MP exports
+ *    retain 100% WYSIWYG physical light leaks with zero horizontal band seams!
  */
-/**
- * Locks exact global physical exposure (`baseParams.exposure_compensation_ev`) AND `globalCal` on a 1024px proxy
- * using fresh `spk_open` + `"full"` tier (100% identical to tiled bands — never calls `spk_set_params` with open-only keys!).
- * Converges the export proxy's raw physical median onto `targetRawP50` within 3 iterations (~30ms) so exported
- * 36.4MP JPG & RAW photos match preview exposure 1:1 with zero highlight blow-out or double-boost!
- */
-DisplayToneCal calibrate_tiled_export_exposure_and_tone(
+void prepare_multiband_export(
     const std::vector<float>& calRgb,
     uint32_t calW,
     uint32_t calH,
     spk::Json& baseParams,
-    bool displayCalibrate,
-    bool hasRefStats,
-    float refP50,
-    float refP98,
-    float lockedGain,
-    float lockedGamma,
-    float targetPreviewP50,
-    float targetPreviewP98,
-    float targetRawP50
+    LeakDeltaOverlay& outLeak
 ) {
-    baseParams.set("glare_active", spk::Json(false));
-    baseParams.set("leak_kind", spk::Json(std::string("off")));
     if (!baseParams.has("grain_seed")) {
         baseParams.set("grain_seed", spk::Json(double(1337)));
     }
-
-    DisplayToneCal globalCal{};
     const bool needAutoExp = baseParams.at("auto_exposure").as_bool(false);
-    const bool hasLockedCal = displayCalibrate && (lockedGain > 0.1f && lockedGamma > 0.1f);
-    const bool hasPreviewTarget = displayCalibrate && (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
-    const bool hasRawTarget = (targetRawP50 >= 0.03f && targetRawP50 <= 0.92f);
-
-    if (hasLockedCal && !needAutoExp && !hasRawTarget) {
-        globalCal.gain = lockedGain;
-        globalCal.gamma = lockedGamma;
-        return globalCal;
-    }
+    const bool hasLightLeak = baseParams.has("leak_kind") && (baseParams.at("leak_kind").dump() != "\"off\"");
+    const double initialUserEv = baseParams.at("exposure_compensation_ev").as_double(0.0);
 
     spk_image calImg{};
     calImg.data = calRgb.data();
@@ -460,7 +398,7 @@ DisplayToneCal calibrate_tiled_export_exposure_and_tone(
     calImg.height = calH;
     calImg.channels = 3;
 
-    auto renderProxyRawStats = [&](const spk::Json& paramsObj, float& outP50, float& outP98) -> bool {
+    auto renderProxyRgba16 = [&](const spk::Json& paramsObj, std::vector<uint16_t>& outPixels, uint32_t& oW, uint32_t& oH) -> bool {
         char* openRep = nullptr;
         const std::string jStr = paramsObj.dump();
         spk_session* s = spk_open(g_engine, &calImg, jStr.c_str(), &openRep);
@@ -469,8 +407,17 @@ DisplayToneCal calibrate_tiled_export_exposure_and_tone(
         spk_result res{};
         bool ok = false;
         if (spk_render(s, "full", &res) == SPK_OK && res.rgba16 && res.width > 0 && res.height > 0) {
-            const uint32_t stridePx = res.row_stride_px >= res.width ? res.row_stride_px : res.width;
-            compute_rgba16_luma_stats(res.rgba16, res.width, res.height, stridePx, outP50, outP98);
+            oW = res.width;
+            oH = res.height;
+            const uint32_t stridePx = res.row_stride_px >= oW ? res.row_stride_px : oW;
+            outPixels.resize(static_cast<size_t>(oW) * static_cast<size_t>(oH) * 4u);
+            for (uint32_t y = 0; y < oH; ++y) {
+                std::memcpy(
+                    outPixels.data() + static_cast<size_t>(y) * oW * 4u,
+                    res.rgba16 + static_cast<size_t>(y) * stridePx * 4u,
+                    static_cast<size_t>(oW) * 4u * sizeof(uint16_t)
+                );
+            }
             ok = true;
         }
         spk_result_free(&res);
@@ -479,12 +426,22 @@ DisplayToneCal calibrate_tiled_export_exposure_and_tone(
         return ok;
     };
 
-    // Step 1: Convert whole-frame `auto_exposure = true` into a fixed global `exposure_compensation_ev` so bands never seam
     if (needAutoExp) {
+        spk::Json autoRefParams = baseParams;
+        autoRefParams.set("glare_active", spk::Json(false));
+        autoRefParams.set("leak_kind", spk::Json(std::string("off")));
+        std::vector<uint16_t> autoRefPx;
+        uint32_t rw = 0, rh = 0;
+        float targetAutoP50 = -1.0f;
+        if (renderProxyRgba16(autoRefParams, autoRefPx, rw, rh)) {
+            compute_rgba16_p50_bt709(autoRefPx.data(), rw, rh, rw, targetAutoP50);
+        }
+
         char* openRep = nullptr;
-        const std::string initJson = baseParams.dump();
+        const std::string initJson = autoRefParams.dump();
         spk_session* solveSess = spk_open(g_engine, &calImg, initJson.c_str(), &openRep);
         if (openRep) spk_string_free(openRep);
+        double curEv = initialUserEv;
         if (solveSess) {
             char* solveReply = nullptr;
             if (spk_solve(solveSess, "exposure", &solveReply) == SPK_OK && solveReply) {
@@ -493,9 +450,7 @@ DisplayToneCal calibrate_tiled_export_exposure_and_tone(
                 if (spk::Json::parse(solveReply, parsed, perr) && parsed.is_object()) {
                     const spk::Json& sp = parsed.has("solved_params") ? parsed.at("solved_params") : parsed;
                     if (sp.at("exposure_compensation_ev").is_number()) {
-                        const double solvedEv = sp.at("exposure_compensation_ev").as_double(0.0);
-                        baseParams.set("auto_exposure", spk::Json(false));
-                        baseParams.set("exposure_compensation_ev", spk::Json(std::clamp(solvedEv, -8.0, 8.0)));
+                        curEv = std::clamp(sp.at("exposure_compensation_ev").as_double(0.0) + initialUserEv, -8.0, 8.0);
                     }
                 }
             }
@@ -503,60 +458,61 @@ DisplayToneCal calibrate_tiled_export_exposure_and_tone(
             spk_session_release(solveSess);
             spk_trim_pool(g_engine, 0);
         }
-        if (baseParams.at("auto_exposure").as_bool(false)) {
-            baseParams.set("auto_exposure", spk::Json(false));
+
+        baseParams.set("auto_exposure", spk::Json(false));
+        baseParams.set("exposure_compensation_ev", spk::Json(curEv));
+
+        if (targetAutoP50 >= 0.004f && targetAutoP50 <= 0.96f) {
+            spk::Json testParams = baseParams;
+            testParams.set("glare_active", spk::Json(false));
+            testParams.set("leak_kind", spk::Json(std::string("off")));
+            for (int iter = 0; iter < 2; ++iter) {
+                std::vector<uint16_t> testPx;
+                uint32_t tw = 0, th = 0;
+                if (!renderProxyRgba16(testParams, testPx, tw, th)) break;
+                float testP50 = 0.45f;
+                compute_rgba16_p50_bt709(testPx.data(), tw, th, tw, testP50);
+                if (std::abs(testP50 - targetAutoP50) < 0.010f) break;
+                const double deltaEv = std::clamp(
+                    2.2 * std::log2(double(std::max(0.004f, targetAutoP50)) / double(std::max(0.004f, testP50))) * 0.85,
+                    -2.5, 2.5
+                );
+                curEv = std::clamp(curEv + deltaEv, -8.0, 8.0);
+                baseParams.set("exposure_compensation_ev", spk::Json(curEv));
+                testParams.set("exposure_compensation_ev", spk::Json(curEv));
+            }
         }
     }
 
-    // Step 2: Physical EV closed-loop convergence directly onto preview's raw 16-bit median (`targetRawP50`)!
-    // Eliminates ANY exposure drift between `spk_solve("exposure")` and `auto_exposure=true`, or `?size=view` vs `FULL_JPG`!
-    float proxyP50 = 0.45f, proxyP98 = 0.92f;
-    bool haveProxy = false;
-    if (hasRawTarget) {
-        double curEv = baseParams.at("exposure_compensation_ev").as_double(0.0);
-        for (int iter = 0; iter < 3; ++iter) {
-            if (!renderProxyRawStats(baseParams, proxyP50, proxyP98)) break;
-            haveProxy = true;
-            const float diff = proxyP50 - targetRawP50;
-            if (std::abs(diff) < 0.012f) break;
-            const double deltaEv = std::clamp(
-                2.2 * std::log2(double(std::max(0.02f, targetRawP50)) / double(std::max(0.02f, proxyP50))) * 0.85,
-                -3.0, 3.0
-            );
-            curEv = std::clamp(curEv + deltaEv, -8.0, 8.0);
-            baseParams.set("auto_exposure", spk::Json(false));
-            baseParams.set("exposure_compensation_ev", spk::Json(curEv));
+    if (hasLightLeak) {
+        spk::Json withLeakParams = baseParams;
+        withLeakParams.set("glare_active", spk::Json(false));
+        spk::Json noLeakParams = withLeakParams;
+        noLeakParams.set("leak_kind", spk::Json(std::string("off")));
+
+        std::vector<uint16_t> pxWith, pxWithout;
+        uint32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+        if (renderProxyRgba16(withLeakParams, pxWith, w1, h1) &&
+            renderProxyRgba16(noLeakParams, pxWithout, w2, h2) &&
+            w1 == w2 && h1 == h2 && w1 >= 2 && h1 >= 2) {
+            outLeak.w = w1;
+            outLeak.h = h1;
+            outLeak.rgb.resize(static_cast<size_t>(w1) * static_cast<size_t>(h1) * 3u);
+            constexpr float inv65535 = 1.0f / 65535.0f;
+            const size_t nPx = static_cast<size_t>(w1) * static_cast<size_t>(h1);
+            for (size_t i = 0; i < nPx; ++i) {
+                const float dr = std::max(0.0f, (static_cast<float>(pxWith[4u * i])     - static_cast<float>(pxWithout[4u * i]))     * inv65535);
+                const float dg = std::max(0.0f, (static_cast<float>(pxWith[4u * i + 1]) - static_cast<float>(pxWithout[4u * i + 1])) * inv65535);
+                const float db = std::max(0.0f, (static_cast<float>(pxWith[4u * i + 2]) - static_cast<float>(pxWithout[4u * i + 2])) * inv65535);
+                outLeak.rgb[3u * i]     = dr;
+                outLeak.rgb[3u * i + 1] = dg;
+                outLeak.rgb[3u * i + 2] = db;
+            }
         }
     }
 
-    // Step 3: Lock display tone calibration strictly matching preview (or identity when displayCalibrate == false)
-    if (!displayCalibrate) {
-        return globalCal;
-    }
-
-    if (hasLockedCal) {
-        globalCal.gain = lockedGain;
-        globalCal.gamma = lockedGamma;
-        return globalCal;
-    }
-
-    if (hasPreviewTarget) {
-        if (!haveProxy) haveProxy = renderProxyRawStats(baseParams, proxyP50, proxyP98);
-        if (haveProxy) {
-            globalCal = solve_exact_preview_match_cal(proxyP50, proxyP98, targetPreviewP50, targetPreviewP98);
-        }
-        return globalCal;
-    }
-
-    // Headless / batch export without preview session: calibrate on neutral print exposure
-    spk::Json neutralParams = baseParams;
-    neutralParams.set("print_exposure", spk::Json(1.0));
-    if (!needAutoExp) neutralParams.set("exposure_compensation_ev", spk::Json(0.0));
-    float np50 = 0.45f, np98 = 0.92f;
-    if (renderProxyRawStats(neutralParams, np50, np98)) {
-        globalCal = solve_display_tone_cal(hasRefStats, refP50, refP98, np50, np98);
-    }
-    return globalCal;
+    baseParams.set("glare_active", spk::Json(false));
+    baseParams.set("leak_kind", spk::Json(std::string("off")));
 }
 
 jobject render_full_rgb_tiled(
@@ -566,45 +522,19 @@ jobject render_full_rgb_tiled(
     uint32_t H,
     bool isLinearProphoto,
     const std::string& paramsIn,
-    bool displayCalibrate,
-    bool hasRefStats = false,
-    float refP50 = 0.46f,
-    float refP98 = 0.94f,
-    float lockedGain = 0.0f,
-    float lockedGamma = 0.0f,
-    float targetPreviewP50 = 0.0f,
-    float targetPreviewP98 = 0.0f,
-    float targetRawP50 = 0.0f
+    int surroundMode
 ) {
     if (!g_engine || !fullRgb || W == 0 || H == 0) {
         g_last_error = "暗房引擎或输入图像无效";
         return nullptr;
     }
 
+    const StaticSurroundCal cal = make_static_surround_cal(surroundMode);
     spk::Json baseParams = build_open_params_obj(paramsIn, isLinearProphoto);
     const uint64_t totalPixels = static_cast<uint64_t>(W) * static_cast<uint64_t>(H);
     constexpr uint64_t kMaxBandPixels = 5500000ULL;
 
     if (totalPixels <= kMaxBandPixels) {
-        // Align small-image exports (2400px Share / 2800px HD Inspect / 2560px export / batch <=5.5MP)
-        // with the EXACT same exposure convergence & neutral-baseline calibration as multi-band exports!
-        DisplayToneCal smallCal{};
-        const bool hasLockedCal = displayCalibrate && (lockedGain > 0.1f && lockedGamma > 0.1f);
-        const bool hasRawTarget = (targetRawP50 >= 0.03f && targetRawP50 <= 0.92f);
-        if (hasRawTarget || (displayCalibrate && !hasLockedCal)) {
-            std::vector<float> calRgb;
-            uint32_t calW = 0, calH = 0;
-            downsample_rgb(fullRgb, W, H, 1024u, calRgb, calW, calH);
-            smallCal = calibrate_tiled_export_exposure_and_tone(
-                calRgb, calW, calH, baseParams, displayCalibrate,
-                hasRefStats, refP50, refP98, lockedGain, lockedGamma,
-                targetPreviewP50, targetPreviewP98, targetRawP50
-            );
-        } else if (hasLockedCal) {
-            smallCal.gain = lockedGain;
-            smallCal.gamma = lockedGamma;
-        }
-
         spk_image img{};
         img.data = fullRgb; img.width = W; img.height = H; img.channels = 3;
 
@@ -643,7 +573,7 @@ jobject render_full_rgb_tiled(
         for (uint32_t y = 0; y < H; ++y) {
             const uint16_t* srcRow = res.rgba16 + static_cast<size_t>(y) * stridePx * 4u;
             uint8_t* dstRow = dstBase + static_cast<size_t>(y) * info.stride;
-            write_rgba16_row_to_argb8888(srcRow, dstRow, W, smallCal);
+            write_rgba16_row_to_argb8888(srcRow, dstRow, W, cal);
         }
         AndroidBitmap_unlockPixels(env, outBmp);
         spk_result_free(&res); spk_session_release(sess); spk_trim_pool(g_engine, 0);
@@ -653,11 +583,10 @@ jobject render_full_rgb_tiled(
     std::vector<float> calRgb;
     uint32_t calW = 0, calH = 0;
     downsample_rgb(fullRgb, W, H, 1024u, calRgb, calW, calH);
-    const DisplayToneCal globalCal = calibrate_tiled_export_exposure_and_tone(
-        calRgb, calW, calH, baseParams, displayCalibrate,
-        hasRefStats, refP50, refP98, lockedGain, lockedGamma,
-        targetPreviewP50, targetPreviewP98, targetRawP50
-    );
+    LeakDeltaOverlay leakOverlay{};
+    prepare_multiband_export(calRgb, calW, calH, baseParams, leakOverlay);
+    calRgb.clear();
+    calRgb.shrink_to_fit();
 
     const double baseFormatMm = baseParams.at("film_format_mm").as_double(36.0);
     const uint32_t fullLongEdge = std::max(W, H);
@@ -676,9 +605,10 @@ jobject render_full_rgb_tiled(
     const uint32_t maxBandH = std::max(256u, static_cast<uint32_t>(kMaxBandPixels / std::max(1u, W)));
     const uint32_t coreH = (maxBandH > 2u * halo + 64u) ? (maxBandH - 2u * halo) : std::max(128u, maxBandH / 2u);
 
-    LOGI("Tiled full-res Spektra export %ux%u: coreH=%u, halo=%u", W, H, coreH, halo);
+    LOGI("Tiled full-res Spektra export %ux%u: coreH=%u, halo=%u, surround=%d", W, H, coreH, halo, surroundMode);
 
     auto* dstBase = static_cast<uint8_t*>(dstPixels);
+    const LeakDeltaOverlay* leakPtr = leakOverlay.active() ? &leakOverlay : nullptr;
     bool allOk = true;
 
     for (uint32_t y0 = 0; y0 < H; y0 += coreH) {
@@ -727,7 +657,7 @@ jobject render_full_rgb_tiled(
         for (uint32_t r = 0; r < copyRows; ++r) {
             const uint16_t* srcRow = res.rgba16 + static_cast<size_t>(localStart + r) * stridePx * 4u;
             uint8_t* dstRow = dstBase + static_cast<size_t>(y0 + r) * info.stride;
-            write_rgba16_row_to_argb8888(srcRow, dstRow, W, globalCal);
+            write_rgba16_row_to_argb8888(srcRow, dstRow, W, cal, leakPtr, y0 + r, H);
         }
 
         spk_result_free(&res);
@@ -748,12 +678,12 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeInitEngine(
     JNIEnv* env, jobject /*thiz*/, jstring jResourcesDir
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
-    const std::string resDir = jstring_to_utf8(env, jResourcesDir);
+    g_last_error.clear();
     if (g_engine) {
         const char* caps = spk_capabilities(g_engine);
         return env->NewStringUTF((std::string("OK|") + (caps ? caps : "{}")).c_str());
     }
-    LOGI("Initializing SpektraLab Vulkan engine from %s", resDir.c_str());
+    const std::string resDir = jstring_to_utf8(env, jResourcesDir);
     g_engine = spk_engine_create(resDir.c_str(), nullptr);
     if (!g_engine) {
         const char* err = spk_last_error(nullptr);
@@ -769,9 +699,9 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeGetLastError(
     JNIEnv* env, jobject /*thiz*/
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
+    if (!g_last_error.empty()) return env->NewStringUTF(g_last_error.c_str());
     const char* engErr = g_engine ? spk_last_error(g_engine) : spk_last_error(nullptr);
-    std::string msg = !g_last_error.empty() ? g_last_error : (engErr ? engErr : "");
-    return env->NewStringUTF(msg.c_str());
+    return env->NewStringUTF(engErr ? engErr : "");
 }
 
 JNIEXPORT jstring JNICALL
@@ -845,7 +775,6 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeOpenRawFile(
         return 0L;
     }
 
-    // Cap interactive RAW preview session to 1800px long edge so mobile Vulkan stays instant & 100% glitch-free
     std::vector<float> sessionRgb;
     const float* uploadPtr = rgb.data();
     uint32_t uploadW = decW, uploadH = decH;
@@ -868,11 +797,12 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeOpenRawFile(
     }
 
     auto* holder = new SessionHolder();
-    float rawRefP50 = 0.46f, rawRefP98 = 0.94f;
-    compute_prophoto_linear_srgb_stats(uploadPtr, uploadW, uploadH, rawRefP50, rawRefP98);
-    holder->session = sess; holder->width = uploadW; holder->height = uploadH;
-    holder->is_raw = true; holder->is_half_size = (halfSize == JNI_TRUE); holder->camera_model = modelName;
-    holder->ref_p50 = rawRefP50; holder->ref_p98 = rawRefP98; holder->has_ref_stats = true;
+    holder->session = sess;
+    holder->width = uploadW;
+    holder->height = uploadH;
+    holder->is_raw = true;
+    holder->is_half_size = (halfSize == JNI_TRUE);
+    holder->camera_model = modelName;
     return reinterpret_cast<jlong>(holder);
 }
 
@@ -886,7 +816,8 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeOpenBitmap(
 
     AndroidBitmapInfo info{};
     if (AndroidBitmap_getInfo(env, jBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
-        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info.width == 0 || info.height == 0) {
         g_last_error = "Bitmap 格式必须为 ARGB_8888";
         return 0L;
     }
@@ -900,13 +831,10 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeOpenBitmap(
     const uint32_t w = info.width;
     const uint32_t h = info.height;
     std::vector<float> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
-
     constexpr float inv255 = 1.0f / 255.0f;
-    const auto* base = static_cast<const uint8_t*>(pixels);
-    float refP50 = 0.46f, refP98 = 0.94f;
-    compute_rgba8_luma_stats(base, w, h, info.stride, refP50, refP98);
+    const auto* srcBase = static_cast<const uint8_t*>(pixels);
     for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* row = base + static_cast<size_t>(y) * info.stride;
+        const uint8_t* row = srcBase + static_cast<size_t>(y) * info.stride;
         float* dst = rgb.data() + static_cast<size_t>(y) * w * 3u;
         for (uint32_t x = 0; x < w; ++x) {
             dst[3u * x]     = static_cast<float>(row[4u * x])     * inv255;
@@ -918,7 +846,6 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeOpenBitmap(
 
     const std::string paramsIn = jstring_to_utf8(env, jParamsJson);
     const std::string mergedJson = merge_open_params(paramsIn, false);
-
     spk_image img{};
     img.data = rgb.data(); img.width = w; img.height = h; img.channels = 3;
 
@@ -932,15 +859,16 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeOpenBitmap(
     }
 
     auto* holder = new SessionHolder();
-    holder->session = sess; holder->width = w; holder->height = h; holder->is_raw = false;
-    holder->ref_p50 = refP50; holder->ref_p98 = refP98; holder->has_ref_stats = true;
+    holder->session = sess;
+    holder->width = w;
+    holder->height = h;
+    holder->is_raw = false;
     return reinterpret_cast<jlong>(holder);
 }
 
 JNIEXPORT jobject JNICALL
 Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
-    JNIEnv* env, jobject /*thiz*/, jobject jBitmap, jstring jParamsJson, jboolean displayCalibrate,
-    jfloat lockedGain, jfloat lockedGamma, jfloat targetPreviewP50, jfloat targetPreviewP98, jfloat targetRawP50
+    JNIEnv* env, jobject /*thiz*/, jobject jBitmap, jstring jParamsJson, jint surroundMode
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     g_last_error.clear();
@@ -968,8 +896,6 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
 
     constexpr float inv255 = 1.0f / 255.0f;
     const auto* srcBase = static_cast<const uint8_t*>(srcPixels);
-    float refP50 = 0.46f, refP98 = 0.94f;
-    compute_rgba8_luma_stats(srcBase, W, H, srcInfo.stride, refP50, refP98);
 
     if (totalPixels <= kMaxBandPixels) {
         std::vector<float> rgb(static_cast<size_t>(W) * static_cast<size_t>(H) * 3u);
@@ -983,9 +909,10 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
             }
         }
         AndroidBitmap_unlockPixels(env, jBitmap);
-        return render_full_rgb_tiled(env, rgb.data(), W, H, false, paramsIn, displayCalibrate == JNI_TRUE, true, refP50, refP98, lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98, targetRawP50);
+        return render_full_rgb_tiled(env, rgb.data(), W, H, false, paramsIn, surroundMode);
     }
 
+    const StaticSurroundCal cal = make_static_surround_cal(surroundMode);
     spk::Json baseParams = build_open_params_obj(paramsIn, false);
     const uint32_t longest = std::max(W, H);
     const double sc = (longest > 1024u) ? (1024.0 / double(longest)) : 1.0;
@@ -1003,11 +930,10 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
             dRow[3u * x + 2] = static_cast<float>(sRow[4u * sx + 2]) * inv255;
         }
     }
-    const DisplayToneCal globalCal = calibrate_tiled_export_exposure_and_tone(
-        calRgb, calW, calH, baseParams, displayCalibrate == JNI_TRUE,
-        true, refP50, refP98, lockedGain, lockedGamma,
-        targetPreviewP50, targetPreviewP98, targetRawP50
-    );
+    LeakDeltaOverlay leakOverlay{};
+    prepare_multiband_export(calRgb, calW, calH, baseParams, leakOverlay);
+    calRgb.clear();
+    calRgb.shrink_to_fit();
 
     const double baseFormatMm = baseParams.at("film_format_mm").as_double(36.0);
     const uint32_t fullLongEdge = std::max(W, H);
@@ -1031,6 +957,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
     const uint32_t maxBandH = std::max(256u, static_cast<uint32_t>(kMaxBandPixels / std::max(1u, W)));
     const uint32_t coreH = (maxBandH > 2u * halo + 64u) ? (maxBandH - 2u * halo) : std::max(128u, maxBandH / 2u);
     auto* dstBase = static_cast<uint8_t*>(dstPixels);
+    const LeakDeltaOverlay* leakPtr = leakOverlay.active() ? &leakOverlay : nullptr;
     std::vector<float> bandRgb;
     bool allOk = true;
 
@@ -1086,7 +1013,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
         for (uint32_t r = 0; r < copyRows; ++r) {
             const uint16_t* sRow = res.rgba16 + static_cast<size_t>(localStart + r) * stridePx * 4u;
             uint8_t* dRow = dstBase + static_cast<size_t>(y0 + r) * dstInfo.stride;
-            write_rgba16_row_to_argb8888(sRow, dRow, W, globalCal);
+            write_rgba16_row_to_argb8888(sRow, dRow, W, cal, leakPtr, y0 + r, H);
         }
 
         spk_result_free(&res);
@@ -1109,12 +1036,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
     jdouble tint,
     jint maxLongEdge,
     jstring jParamsJson,
-    jboolean displayCalibrate,
-    jfloat lockedGain,
-    jfloat lockedGamma,
-    jfloat targetPreviewP50,
-    jfloat targetPreviewP98,
-    jfloat targetRawP50
+    jint surroundMode
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     g_last_error.clear();
@@ -1129,7 +1051,6 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
     bool ok = false;
 
     if (maxLongEdge > 0 && maxLongEdge <= 3200) {
-        // Fast 14-bit linear ProPhoto half-size decode (~3680px on K-1) preserving custom WB, 85B Mired & Blend highlights!
         std::string modelName;
         ok = decode_raw_fast_half_size(
             pathStr, useCustomWb == JNI_TRUE, tempKelvin, tint,
@@ -1173,15 +1094,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
         rgb.shrink_to_fit();
     }
 
-    float rawRefP50 = 0.46f, rawRefP98 = 0.94f;
-    if (displayCalibrate == JNI_TRUE) {
-        compute_prophoto_linear_srgb_stats(renderPtr, renderW, renderH, rawRefP50, rawRefP98);
-    }
-    return render_full_rgb_tiled(
-        env, renderPtr, renderW, renderH, true, paramsIn,
-        displayCalibrate == JNI_TRUE, true, rawRefP50, rawRefP98,
-        lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98, targetRawP50
-    );
+    return render_full_rgb_tiled(env, renderPtr, renderW, renderH, true, paramsIn, surroundMode);
 }
 
 JNIEXPORT jstring JNICALL
@@ -1248,33 +1161,9 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeSceneLatitude(
     return env->NewStringUTF((std::string("OK|") + out).c_str());
 }
 
-JNIEXPORT jfloatArray JNICALL
-Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeGetSessionDisplayCal(
-    JNIEnv* env, jobject /*thiz*/, jlong handle
-) {
-    std::lock_guard<std::mutex> lock(g_engine_mutex);
-    auto* holder = reinterpret_cast<SessionHolder*>(handle);
-    if (!holder) return nullptr;
-    jfloatArray arr = env->NewFloatArray(8);
-    if (!arr) return nullptr;
-    const jfloat vals[8] = {
-        holder->cal_valid ? holder->cached_cal.gain : 0.0f,
-        holder->cal_valid ? holder->cached_cal.gamma : 0.0f,
-        holder->cal_valid ? 1.0f : 0.0f,
-        holder->has_preview_stats ? holder->last_preview_p50 : 0.0f,
-        holder->has_preview_stats ? holder->last_preview_p98 : 0.0f,
-        holder->has_preview_stats ? 1.0f : 0.0f,
-        holder->has_preview_stats ? holder->last_raw_p50 : 0.0f,
-        holder->has_preview_stats ? holder->last_raw_p98 : 0.0f
-    };
-    env->SetFloatArrayRegion(arr, 0, 8, vals);
-    return arr;
-}
-
 JNIEXPORT jobject JNICALL
 Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderToBitmap(
-    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring jTier, jboolean reprintOnly,
-    jboolean displayCalibrate, jboolean resetCal, jstring jNeutralCalJson, jstring jRestoreParamsJson
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring jTier, jboolean reprintOnly, jint surroundMode
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     g_last_error.clear();
@@ -1282,39 +1171,8 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderToBitmap(
     if (!holder || !holder->session) { g_last_error = "无效的暗房会话"; return nullptr; }
 
     const std::string tier = jstring_to_utf8(env, jTier);
-    const std::string neutralCalJson = jstring_to_utf8(env, jNeutralCalJson);
-    const std::string restoreParamsJson = jstring_to_utf8(env, jRestoreParamsJson);
-
-    // If re-calibrating a film/paper baseline while user ALREADY has manual EV or printBrightness,
-    // measure `cached_cal` on neutral exposure FIRST, then restore user params so user shifts are 100% preserved!
-    bool effectiveReprintOnly = (reprintOnly == JNI_TRUE);
-    bool calComputedOnNeutral = false;
-    if (displayCalibrate == JNI_TRUE && (!holder->cal_valid || resetCal == JNI_TRUE) &&
-        !neutralCalJson.empty() && !restoreParamsJson.empty()) {
-        char* rep1 = nullptr;
-        if (spk_set_params(holder->session, neutralCalJson.c_str(), &rep1) == SPK_OK) {
-            spk_result calRes{};
-            if (spk_render(holder->session, tier.c_str(), &calRes) == SPK_OK &&
-                calRes.rgba16 && calRes.width > 0 && calRes.height > 0) {
-                const uint32_t cStride = calRes.row_stride_px >= calRes.width ? calRes.row_stride_px : calRes.width;
-                float op50 = 0.45f, op98 = 0.92f;
-                compute_rgba16_luma_stats(calRes.rgba16, calRes.width, calRes.height, cStride, op50, op98);
-                holder->cached_cal = solve_display_tone_cal(holder->has_ref_stats, holder->ref_p50, holder->ref_p98, op50, op98);
-                holder->cal_valid = true;
-                calComputedOnNeutral = true;
-            }
-            spk_result_free(&calRes);
-        }
-        if (rep1) spk_string_free(rep1);
-
-        char* rep2 = nullptr;
-        spk_set_params(holder->session, restoreParamsJson.c_str(), &rep2);
-        if (rep2) spk_string_free(rep2);
-        effectiveReprintOnly = false;
-    }
-
     spk_result res{};
-    const spk_status st = effectiveReprintOnly
+    const spk_status st = (reprintOnly == JNI_TRUE)
         ? spk_reprint(holder->session, tier.c_str(), &res)
         : spk_render(holder->session, tier.c_str(), &res);
 
@@ -1338,29 +1196,13 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderToBitmap(
     }
 
     const uint32_t stridePx = res.row_stride_px >= res.width ? res.row_stride_px : res.width;
-    float rawOutP50 = 0.45f, rawOutP98 = 0.92f;
-    compute_rgba16_luma_stats(res.rgba16, res.width, res.height, stridePx, rawOutP50, rawOutP98);
-    holder->last_raw_p50 = rawOutP50;
-    holder->last_raw_p98 = rawOutP98;
-
-    DisplayToneCal activeCal{};
-    if (displayCalibrate == JNI_TRUE) {
-        if (!calComputedOnNeutral && (!holder->cal_valid || resetCal == JNI_TRUE)) {
-            holder->cached_cal = solve_display_tone_cal(holder->has_ref_stats, holder->ref_p50, holder->ref_p98, rawOutP50, rawOutP98);
-            holder->cal_valid = true;
-        }
-        activeCal = holder->cached_cal;
-    } else {
-        holder->cal_valid = false;
-    }
+    const StaticSurroundCal cal = make_static_surround_cal(surroundMode);
     auto* dstBase = static_cast<uint8_t*>(dstPixels);
     for (uint32_t y = 0; y < res.height; ++y) {
         const uint16_t* srcRow = res.rgba16 + static_cast<size_t>(y) * stridePx * 4u;
         uint8_t* dstRow = dstBase + static_cast<size_t>(y) * info.stride;
-        write_rgba16_row_to_argb8888(srcRow, dstRow, res.width, activeCal);
+        write_rgba16_row_to_argb8888(srcRow, dstRow, res.width, cal);
     }
-    compute_rgba8_luma_stats(dstBase, res.width, res.height, info.stride, holder->last_preview_p50, holder->last_preview_p98);
-    holder->has_preview_stats = true;
 
     AndroidBitmap_unlockPixels(env, outBmp);
     spk_result_free(&res);

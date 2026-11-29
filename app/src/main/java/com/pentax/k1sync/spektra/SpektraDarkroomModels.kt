@@ -226,6 +226,9 @@ data class SpektraDarkroomParams(
                 val keys = delta.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
+                    // Keep exposure_compensation_ev & auto_exposure controlled explicitly by SpektraDarkroomParams
+                    // so the EV slider & Auto Exposure toggle are never silently overwritten!
+                    if (k == "auto_exposure" || k == "exposure_compensation_ev") continue
                     obj.put(k, delta.get(k))
                 }
             } catch (_: Exception) {
@@ -236,6 +239,32 @@ data class SpektraDarkroomParams(
         }
         return obj.toString()
     }
+
+    fun resolveViewingSurroundMode(): Int {
+        if (!displayToneCalibrate) return 0
+        val stock = SpektraCatalog.findFilm(filmStockId)
+        val isCinemaPrint = !scanFilm && (
+            stock.category == FilmCategory.CINE ||
+                printStockId.contains("2383") ||
+                printStockId.contains("2393") ||
+                printStockId.contains("2395")
+            )
+        return when {
+            stock.isSlide || isCinemaPrint -> 3
+            !scanFilm -> 2
+            else -> 1
+        }
+    }
+
+    fun toBatchExportJson(): String = copy(
+        autoExposure = true,
+        exposureCompEv = 0f,
+        cFilterNeutral = null,
+        mFilterNeutral = null,
+        yFilterNeutral = null,
+        sceneLatitudeActive = false,
+        sceneLatitudeDeltaJson = null
+    ).toEngineJson()
 
     fun toPrintOnlyEngineJson(prev: SpektraDarkroomParams): String {
         val obj = JSONObject()

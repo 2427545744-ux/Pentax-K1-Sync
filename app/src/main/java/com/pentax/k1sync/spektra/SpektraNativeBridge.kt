@@ -36,21 +36,10 @@ object SpektraNativeBridge {
         paramsJson: String
     ): Long
     external fun nativeOpenBitmap(bitmap: Bitmap, paramsJson: String): Long
-    /**
-     * Returns [calGain, calGamma, calValid, previewOutP50, previewOutP98, hasPreviewStats, previewRawP50, previewRawP98]
-     * from the active live preview session so full-res export locks BOTH physical film EV AND display tone 100% WYSIWYG!
-     */
-    external fun nativeGetSessionDisplayCal(handle: Long): FloatArray?
-
     external fun nativeRenderBitmapFullTiled(
         bitmap: Bitmap,
         paramsJson: String,
-        displayCalibrate: Boolean,
-        lockedGain: Float,
-        lockedGamma: Float,
-        targetPreviewP50: Float,
-        targetPreviewP98: Float,
-        targetRawP50: Float
+        surroundMode: Int
     ): Bitmap?
     external fun nativeRenderRawFullTiled(
         filePath: String,
@@ -60,17 +49,12 @@ object SpektraNativeBridge {
         tint: Double,
         maxLongEdge: Int,
         paramsJson: String,
-        displayCalibrate: Boolean,
-        lockedGain: Float,
-        lockedGamma: Float,
-        targetPreviewP50: Float,
-        targetPreviewP98: Float,
-        targetRawP50: Float
+        surroundMode: Int
     ): Bitmap?
     external fun nativeSetParams(handle: Long, paramsJson: String): String
     external fun nativeSolve(handle: Long, target: String): String
     external fun nativeSceneLatitude(handle: Long, requestJson: String?): String
-    external fun nativeRenderToBitmap(handle: Long, tier: String, reprintOnly: Boolean, displayCalibrate: Boolean, resetCal: Boolean, neutralCalJson: String, restoreParamsJson: String): Bitmap?
+    external fun nativeRenderToBitmap(handle: Long, tier: String, reprintOnly: Boolean, surroundMode: Int): Bitmap?
     external fun nativeCloseSession(handle: Long)
     external fun nativeDecodeRawPreview(filePath: String, maxLongEdge: Int): Bitmap?
 

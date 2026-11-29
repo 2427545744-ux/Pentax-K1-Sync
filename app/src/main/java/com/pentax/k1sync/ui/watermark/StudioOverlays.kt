@@ -388,7 +388,7 @@ fun WatermarkFullscreenOverlay(viewModel: MainViewModel) {
     val gradedBitmap = state.fullscreenHighResBitmap ?: previewBmp
     val originalBitmap = state.sourceBitmap
     val wiperBeforeBmp = state.croppedOriginalBitmap ?: originalBitmap
-    val wiperAfterBmp = state.gradedNoWatermarkBitmap ?: gradedBitmap
+    val wiperAfterBmp = state.fullscreenHighResNoWmBitmap ?: state.gradedNoWatermarkBitmap ?: gradedBitmap
     val activeBitmap = if (holdCompareOriginal && originalBitmap != null) originalBitmap else gradedBitmap
 
     Column(

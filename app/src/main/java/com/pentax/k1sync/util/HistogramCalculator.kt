@@ -27,7 +27,7 @@ object HistogramCalculator {
             val r = (px shr 16) and 0xFF
             val g = (px shr 8) and 0xFF
             val b = px and 0xFF
-            val y = (0.299f * r + 0.587f * g + 0.114f * b).toInt().coerceIn(0, 255)
+            val y = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
             luma[(y * scale).toInt()]++
             red[(r * scale).toInt()]++
             green[(g * scale).toInt()]++

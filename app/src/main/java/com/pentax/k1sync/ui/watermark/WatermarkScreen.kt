@@ -740,15 +740,29 @@ private fun DarkroomLutWorkbenchTab(
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(PentaxGreen.copy(alpha = 0.18f))
-                                .border(0.5.dp, PentaxGreen, RoundedCornerShape(8.dp))
-                                .clickable(enabled = !state.spektraSolving) { viewModel.solveSpektraAutoBalance() }
+                                .background(if (spk.autoExposure) PentaxGreen.copy(alpha = 0.18f) else ObsidianBg)
+                                .border(0.5.dp, if (spk.autoExposure) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
+                                .clickable(enabled = !state.spektraSolving) { viewModel.toggleSpektraAutoExposure() }
                                 .padding(horizontal = 7.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Rounded.AutoAwesome, null, tint = PentaxGreen, modifier = Modifier.size(12.dp))
+                            Icon(
+                                Icons.Rounded.AutoAwesome,
+                                null,
+                                tint = if (spk.autoExposure) PentaxGreen else InkSecondary,
+                                modifier = Modifier.size(12.dp)
+                            )
                             Spacer(Modifier.width(3.dp))
-                            Text(if (state.spektraSolving) "校准中" else "自动曝光", color = PentaxGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = when {
+                                    state.spektraSolving -> "校准中"
+                                    spk.autoExposure -> "自动曝光 ✓"
+                                    else -> "自动曝光"
+                                },
+                                color = if (spk.autoExposure) PentaxGreen else InkSecondary,
+                                fontSize = 10.sp,
+                                fontWeight = if (spk.autoExposure) FontWeight.Bold else FontWeight.Medium
+                            )
                         }
                         Box(
                             modifier = Modifier

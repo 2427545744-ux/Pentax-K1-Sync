@@ -316,7 +316,8 @@ enum class PsGradePreset(
         "青橙电影", "暗部青蓝 · 高光暖橙", 0xFF1B8BA8, 0xFFE58235,
         PostToneConfig(
             contrast = 0.14f,
-            vibrance = 0.18f,
+            colorDensity = 0.34f,
+            saturation = 0.08f,
             shadowCyanRed = -0.32f,
             shadowYellowBlue = 0.24f,
             highCyanRed = 0.24f,
@@ -335,7 +336,8 @@ enum class PsGradePreset(
             highlights = -0.14f,
             shadows = 0.24f,
             contrast = -0.10f,
-            vibrance = 0.10f,
+            colorDensity = 0.16f,
+            saturation = 0.04f,
             shadowCyanRed = -0.20f,
             shadowYellowBlue = 0.22f,
             highYellowBlue = -0.10f,
@@ -354,7 +356,8 @@ enum class PsGradePreset(
         "柯达暖金", "胶片暖阳 · 暗部微青", 0xFFDFA33C, 0xFF426E78,
         PostToneConfig(
             contrast = 0.12f,
-            vibrance = 0.16f,
+            colorDensity = 0.30f,
+            saturation = 0.06f,
             shadowCyanRed = -0.14f,
             shadowYellowBlue = 0.12f,
             midCyanRed = 0.16f,
@@ -374,7 +377,8 @@ enum class PsGradePreset(
         PostToneConfig(
             highlights = -0.18f,
             contrast = 0.10f,
-            vibrance = 0.12f,
+            colorDensity = 0.26f,
+            saturation = 0.04f,
             shadowCyanRed = -0.26f,
             shadowMagentaGreen = 0.22f,
             midMagentaGreen = -0.08f,
@@ -411,7 +415,8 @@ enum class PsGradePreset(
         PostToneConfig(
             highlights = -0.10f,
             shadows = 0.18f,
-            vibrance = 0.12f,
+            colorDensity = 0.18f,
+            saturation = 0.04f,
             shadowCyanRed = -0.10f,
             shadowYellowBlue = 0.14f,
             highCyanRed = 0.14f,
@@ -432,8 +437,8 @@ enum class PsGradePreset(
             whites = 0.14f,
             blacks = -0.12f,
             contrast = 0.10f,
-            colorDensity = 0.42f,
-            vibrance = 0.12f,
+            colorDensity = 0.48f,
+            saturation = 0.06f,
             shadowCyanRed = -0.08f,
             shadowYellowBlue = 0.10f,
             greenHue = 0.22f,
@@ -483,8 +488,8 @@ enum class PsGradePreset(
             highlights = -0.14f,
             shadows = 0.16f,
             whites = 0.10f,
-            colorDensity = 0.32f,
-            vibrance = 0.14f,
+            colorDensity = 0.40f,
+            saturation = 0.06f,
             shadowCyanRed = -0.10f,
             shadowYellowBlue = 0.18f,
             highCyanRed = 0.18f,
@@ -599,7 +604,7 @@ object PostDarkroomAdjuster {
         targetLum: Float,
         out: FloatArray
     ) {
-        val curLum = 0.299f * rIn + 0.587f * gIn + 0.114f * bIn
+        val curLum = 0.2126f * rIn + 0.7152f * gIn + 0.0722f * bIn
         val d = targetLum - curLum
         var r = rIn + d
         var g = gIn + d
@@ -1056,7 +1061,7 @@ object PostDarkroomAdjuster {
                         val pb = (px and 0xFF) * inv255
                         val dc = min(pr, min(pg, pb))
                         darkSmall[dOff + sx] = dc
-                        val luma = 0.299f * pr + 0.587f * pg + 0.114f * pb
+                        val luma = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb
                         if (dc > 0.45f && luma > maxBright) {
                             maxBright = luma
                             atmR = pr.coerceIn(0.75f, 0.98f)
@@ -1126,7 +1131,7 @@ object PostDarkroomAdjuster {
                         val pr = ((px ushr 16) and 0xFF) * inv255
                         val pg = ((px ushr 8) and 0xFF) * inv255
                         val pb = (px and 0xFF) * inv255
-                        small[dOff + sx] = 0.299f * pr + 0.587f * pg + 0.114f * pb
+                        small[dOff + sx] = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb
                     }
                 }
                 lowLuma = separableBoxBlurFloat(small, lw, lh, radius = 3, passes = 2)
