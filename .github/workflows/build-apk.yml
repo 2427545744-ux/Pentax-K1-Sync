@@ -1,4 +1,4 @@
-name: Build Pentax K-1 Sync v6 (SpektraLab + LibRaw) APK
+name: Build Pentax Lab v8.0.0 (SpektraLab + LibRaw) APK
 
 on:
   push:
@@ -78,11 +78,11 @@ jobs:
         working-directory: ${{ steps.find_project.outputs.project_dir }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/PentaxK1Sync-v7.3.1-release.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/PentaxLab-v8.0.0-release.apk"
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PentaxK1Sync-v7.3.1-APK
+          name: PentaxLab-v8.0.0-APK
           path: dist/*.apk
           retention-days: 30
