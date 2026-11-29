@@ -285,6 +285,7 @@ data class SpektraDarkroomParams(
 
     fun isPrintOnlyDeltaFrom(other: SpektraDarkroomParams): Boolean {
         return filmStockId == other.filmStockId &&
+            printStockId == other.printStockId &&
             scanFilm == other.scanFilm &&
             filmFormat == other.filmFormat &&
             exposureCompEv == other.exposureCompEv &&

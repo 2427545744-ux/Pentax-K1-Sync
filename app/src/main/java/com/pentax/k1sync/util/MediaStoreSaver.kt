@@ -228,7 +228,7 @@ object MediaStoreSaver {
         }
     }
 
-    private fun writeExifToFile(file: File, exif: PhotoExif, artist: String, copyright: String) {
+    internal fun writeExifToFile(file: File, exif: PhotoExif, artist: String, copyright: String) {
         try {
             val ei = ExifInterface(file.absolutePath)
             val model = exif.cameraModel.trim().ifBlank { "PENTAX K-1" }
@@ -236,7 +236,7 @@ object MediaStoreSaver {
                 ei.setAttribute(ExifInterface.TAG_MAKE, "RICOH IMAGING COMPANY, LTD.")
             }
             ei.setAttribute(ExifInterface.TAG_MODEL, model)
-            ei.setAttribute(ExifInterface.TAG_SOFTWARE, "Pentax Lab v8.0.2")
+            ei.setAttribute(ExifInterface.TAG_SOFTWARE, "Pentax Lab v8.1.0")
             ei.setAttribute(ExifInterface.TAG_COLOR_SPACE, "1")
             if (artist.isNotBlank()) {
                 ei.setAttribute(ExifInterface.TAG_ARTIST, artist.trim())

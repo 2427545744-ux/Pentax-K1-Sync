@@ -71,7 +71,7 @@ class CameraSyncCoordinator {
     }
 
     fun selectDeduplicatedTetherTargets(newPhotos: List<CameraPhoto>): List<CameraPhoto> {
-        val grouped = newPhotos.groupBy { "${it.dateGroup}/${it.baseName}" }
+        val grouped = newPhotos.groupBy { "${it.dir}/${it.baseName}" }
         val toDownload = mutableListOf<CameraPhoto>()
         synchronized(lock) {
             for ((baseKey, group) in grouped) {

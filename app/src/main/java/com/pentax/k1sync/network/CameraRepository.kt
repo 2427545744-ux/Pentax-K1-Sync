@@ -2,6 +2,7 @@ package com.pentax.k1sync.network
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import com.pentax.k1sync.cache.AppPreferencesStore
 import com.pentax.k1sync.cache.DownloadHistoryStore
 import com.pentax.k1sync.cache.FavoriteStore
@@ -109,7 +110,8 @@ class CameraRepository(
         if (isMockMode) {
             delay(90)
             val bytes = mockRepo.renderMockPhotoBytes(photo, 1620, 1080)
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888; inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB) }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
                 ?: return Result.failure(IllegalStateException("解码失败"))
             previewCache.put(key, bmp)
             return Result.success(bmp to photo.exif)

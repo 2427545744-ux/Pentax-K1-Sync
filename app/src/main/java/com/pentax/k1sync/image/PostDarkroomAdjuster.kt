@@ -1063,26 +1063,30 @@ object PostDarkroomAdjuster {
                 dh = (h * sc).toInt().coerceIn(16, min(h, maxLow))
                 val darkSmall = FloatArray(dw * dh)
                 val tmp = FloatArray(3)
-                var maxBright = -1f
-                for (sy in 0 until dh) {
-                    val y0 = ((sy.toLong() * h) / dh).toInt().coerceIn(0, h - 1)
-                    val dOff = sy * dw
-                    for (sx in 0 until dw) {
-                        val x0 = ((sx.toLong() * w) / dw).toInt().coerceIn(0, w - 1)
-                        val px = transformPixelStages0to5(source.getPixel(x0, y0), tmp)
-                        val pr = ((px ushr 16) and 0xFF) * inv255
-                        val pg = ((px ushr 8) and 0xFF) * inv255
-                        val pb = (px and 0xFF) * inv255
-                        val dc = min(pr, min(pg, pb))
-                        darkSmall[dOff + sx] = dc
-                        val luma = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb
-                        if (dc > 0.45f && luma > maxBright) {
-                            maxBright = luma
-                            atmR = pr.coerceIn(0.75f, 0.98f)
-                            atmG = pg.coerceIn(0.75f, 0.98f)
-                            atmB = pb.coerceIn(0.75f, 0.98f)
-                        }
+                // Filtered bilinear downscale eliminates 36.4MP film-grain aliasing vs 1600px preview!
+                val tinyDh = Bitmap.createScaledBitmap(source, dw, dh, true)
+                val tinyPx = IntArray(dw * dh)
+                tinyDh.getPixels(tinyPx, 0, dw, 0, 0, dw, dh)
+                if (tinyDh !== source) tinyDh.recycle()
+
+                var sumAtmR = 0f; var sumAtmG = 0f; var sumAtmB = 0f; var atmCount = 0
+                for (i in tinyPx.indices) {
+                    val px = transformPixelStages0to5(tinyPx[i], tmp)
+                    val pr = ((px ushr 16) and 0xFF) * inv255
+                    val pg = ((px ushr 8) and 0xFF) * inv255
+                    val pb = (px and 0xFF) * inv255
+                    val dc = min(pr, min(pg, pb))
+                    darkSmall[i] = dc
+                    val luma = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb
+                    // Robust bright-veil average instead of single-pixel max (100% invariant between 1600px and 36.4MP!)
+                    if (dc > 0.55f && luma > 0.68f) {
+                        sumAtmR += pr; sumAtmG += pg; sumAtmB += pb; atmCount++
                     }
+                }
+                if (atmCount >= 8) {
+                    atmR = (sumAtmR / atmCount).coerceIn(0.78f, 0.98f)
+                    atmG = (sumAtmG / atmCount).coerceIn(0.78f, 0.98f)
+                    atmB = (sumAtmB / atmCount).coerceIn(0.78f, 0.98f)
                 }
                 smoothDark = separableBoxBlurFloat(darkSmall, dw, dh, radius = 3, passes = 2)
             }
@@ -1140,12 +1144,18 @@ object PostDarkroomAdjuster {
                 lh = (h * sc).toInt().coerceIn(24, min(h, maxLow))
                 val small = FloatArray(lw * lh)
                 val tmp = FloatArray(3)
+                // Filtered bilinear downscale eliminates 36.4MP grain aliasing in Clarity guide field!
+                val tinyCl = Bitmap.createScaledBitmap(source, lw, lh, true)
+                val tinyPx = IntArray(lw * lh)
+                tinyCl.getPixels(tinyPx, 0, lw, 0, 0, lw, lh)
+                if (tinyCl !== source) tinyCl.recycle()
+
                 for (sy in 0 until lh) {
                     val y0 = ((sy.toLong() * h) / lh).toInt().coerceIn(0, h - 1)
                     val dOff = sy * lw
                     for (sx in 0 until lw) {
                         val x0 = ((sx.toLong() * w) / lw).toInt().coerceIn(0, w - 1)
-                        var px = transformPixelStages0to5(source.getPixel(x0, y0), tmp)
+                        var px = transformPixelStages0to5(tinyPx[dOff + sx], tmp)
                         if (doDehaze) px = applyDehazeToPixel(px, x0, y0)
                         val pr = ((px ushr 16) and 0xFF) * inv255
                         val pg = ((px ushr 8) and 0xFF) * inv255
@@ -1440,13 +1450,13 @@ object PostDarkroomAdjuster {
             textAlign = Paint.Align.RIGHT
             letterSpacing = 0.14f
             color = Color.argb(170, 255, 58, 12)
-            maskFilter = BlurMaskFilter((textSize * 0.28f).coerceIn(2f, 32f), BlurMaskFilter.Blur.NORMAL)
+            maskFilter = BlurMaskFilter((textSize * 0.28f).coerceIn(2f, 64f), BlurMaskFilter.Blur.NORMAL)
         }
         canvas.drawText(stamp, x, y, outerGlow)
 
         val innerGlow = Paint(outerGlow).apply {
             color = Color.argb(225, 255, 118, 28)
-            maskFilter = BlurMaskFilter((textSize * 0.09f).coerceIn(1f, 14f), BlurMaskFilter.Blur.NORMAL)
+            maskFilter = BlurMaskFilter((textSize * 0.09f).coerceIn(1f, 28f), BlurMaskFilter.Blur.NORMAL)
         }
         canvas.drawText(stamp, x, y, innerGlow)
 

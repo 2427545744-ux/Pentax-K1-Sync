@@ -3,6 +3,7 @@ package com.pentax.k1sync.viewmodel
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -482,7 +483,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val savedPrefs = repo.prefsStore.loadWatermarkDefaults()
             val samplePhoto = repo.mockRepo.listPhotos(StorageSlot.SD1).first()
             val bytes = repo.mockRepo.renderMockPhotoBytes(samplePhoto, 1440, 960)
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val decOpts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888; inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB) }
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decOpts)
             if (bmp != null) {
                 val cfg = WatermarkConfig.fromExif(samplePhoto.exif ?: PhotoExif(), savedPrefs)
                 _watermarkState.update {
@@ -1997,26 +1999,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         val mergedExif = enrichExifWithManualLens(mergeExif(fileExif, cachedExif))
                                         val studioState = _watermarkState.value
                                         val cfg = WatermarkConfig.fromExif(mergedExif, studioState.config)
-                                        val graded = if (studioState.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM && ensureSpektraEngineReady()) {
-                                            SpektraNativeBridge.nativeRenderBitmapFullTiled(
-                                                bmp,
-                                                studioState.spektraParams.toBatchExportJson(),
-                                                studioState.spektraParams.resolveViewingSurroundMode()
-                                            ) ?: bmp
-                                        } else {
-                                            CubeLutEngine.applyLut(bmp, studioState.activeLutPreset, studioState.lutIntensity)
-                                        }
-                                        val toned = PostDarkroomAdjuster.apply(graded, resolveEffectivePostTone(studioState.copy(isRawSource = false)), cfg.showVintageDateImprint, cfg.dateTime)
-                                        val marked = if (cfg.watermarkEnabled) PentaxWatermarkRenderer.render(toned, cfg) else toned
+                                        val useSpk = studioState.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM && ensureSpektraEngineReady()
+                                        val marked = DarkroomPipelineEngine.renderBatchBitmap(
+                                            sourceBitmap = bmp,
+                                            useSpektra = useSpk,
+                                            batchSpektraJson = studioState.spektraParams.toBatchExportJson(),
+                                            surroundMode = studioState.spektraParams.resolveViewingSurroundMode(),
+                                            lutPreset = studioState.activeLutPreset,
+                                            lutIntensity = studioState.lutIntensity,
+                                            cropConfig = CropStraightenConfig(),
+                                            effectivePostTone = resolveEffectivePostTone(studioState.copy(isRawSource = false)),
+                                            watermarkConfig = cfg,
+                                            maxLongEdge = null
+                                        )
                                         MediaStoreSaver.saveBitmapAsJpeg(
                                             ctx, marked, outName.substringBeforeLast('.') + "_pentax_wm.jpg",
                                             exifToEmbed = mergedExif,
                                             artist = cfg.signature,
                                             copyright = cfg.copyrightNotice
                                         )
-                                        if (marked !== toned) marked.recycle()
-                                        if (toned !== graded) toned.recycle()
-                                        if (graded !== bmp) graded.recycle()
+                                        if (marked !== bmp) marked.recycle()
                                         bmp.recycle()
                                     }
                                     saveResult.onSuccess { savedPath ->
@@ -3362,14 +3364,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         triggerWatermarkPreview(35L)
     }
 
-    private fun scaleBitmapToMaxEdge(src: Bitmap, maxLongEdge: Int): Bitmap {
-        val longEdge = maxOf(src.width, src.height)
-        if (longEdge <= maxLongEdge) return src
-        val scale = maxLongEdge.toFloat() / longEdge.toFloat()
-        val dstW = (src.width * scale).roundToInt().coerceAtLeast(16)
-        val dstH = (src.height * scale).roundToInt().coerceAtLeast(16)
-        return Bitmap.createScaledBitmap(src, dstW, dstH, true)
-    }
+    private fun scaleBitmapToMaxEdge(src: Bitmap, maxLongEdge: Int): Bitmap =
+        DarkroomPipelineEngine.scaleBitmapToMaxEdge(src, maxLongEdge)
 
     fun updateCropAspectRatio(ratio: CropAspectRatio) {
         recordStudioHistory()
@@ -3458,6 +3454,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _watermarkState.update { it.copy(isLoadingFullscreenHd = true) }
             try {
+                watermarkRenderJob?.cancel()
                 val hdNoWmState = st.copy(config = st.config.copy(highQualityExport = false, watermarkEnabled = false))
                 val hdNoWmBmp = renderFullPipeline(hdNoWmState, isExport = true, exportMaxEdgeOverride = 2800)?.first
                 val hdFinalBmp = if (hdNoWmBmp != null && st.config.watermarkEnabled) {
@@ -3749,61 +3746,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (isExport) {
             if (!ensureSpektraEngineReady()) return@withContext null
-            val paramsJson = p.toEngineJson()
-
-            if (state.isRawSource && !state.sourceRawPath.isNullOrBlank()) {
-                val maxEdgePx = exportMaxEdgeOverride ?: 0
-                _watermarkState.update {
-                    it.copy(
-                        spektraStatusText = if (maxEdgePx > 0) "LibRaw 14-bit 高清暗房演算中 (${maxEdgePx}px)..."
-                        else "LibRaw 全分辨率 14-bit 分带暗房渲染中..."
-                    )
-                }
-                val (expRawUseWb, expRawK, expRawT) = resolveEffectiveRawWb(state)
-                val outBmp = SpektraNativeBridge.nativeRenderRawFullTiled(
-                    filePath = state.sourceRawPath,
-                    useHeadroom = false,
-                    useCustomWb = expRawUseWb,
-                    tempKelvin = expRawK.toDouble(),
-                    tint = expRawT.toDouble(),
-                    maxLongEdge = maxEdgePx,
-                    paramsJson = paramsJson,
-                    surroundMode = surroundMode
-                )
-                _watermarkState.update {
-                    it.copy(spektraStatusText = "${it.spektraDeviceName.ifBlank { "Vulkan GPU" }} · 14-bit RAW 高速预览")
-                }
-                if (outBmp == null) {
-                    val err = SpektraNativeBridge.nativeGetLastError().ifBlank { "全分辨率暗房渲染失败" }
-                    _watermarkState.update { it.copy(spektraError = err) }
-                }
-                return@withContext outBmp
-            } else {
-                val baseBmp = overrideSourceBitmap ?: state.sourceBitmap ?: return@withContext null
-                val targetBmp = if (exportMaxEdgeOverride != null) {
-                    scaleBitmapToMaxEdge(baseBmp, exportMaxEdgeOverride)
-                } else if (!state.config.highQualityExport) {
-                    scaleBitmapToMaxEdge(baseBmp, 2560)
-                } else {
-                    baseBmp
-                }
-                _watermarkState.update {
-                    it.copy(spektraStatusText = "81 波长全分辨率分带渲染中 (${targetBmp.width}×${targetBmp.height})...")
-                }
-                val outBmp = try {
-                    SpektraNativeBridge.nativeRenderBitmapFullTiled(targetBmp, paramsJson, surroundMode)
-                } finally {
-                    if (targetBmp !== baseBmp) targetBmp.recycle()
-                    _watermarkState.update {
-                        it.copy(spektraStatusText = "${it.spektraDeviceName.ifBlank { "Vulkan GPU" }} · JPG 线性还原")
-                    }
-                }
-                if (outBmp == null) {
-                    val err = SpektraNativeBridge.nativeGetLastError().ifBlank { "暗房分带渲染失败" }
-                    _watermarkState.update { it.copy(spektraError = err) }
-                }
-                return@withContext outBmp
+            val res = DarkroomPipelineEngine.renderSpektraExportBitmap(
+                state = state,
+                overrideSourceBitmap = overrideSourceBitmap,
+                exportMaxEdgeOverride = exportMaxEdgeOverride,
+                onStatus = { status -> _watermarkState.update { it.copy(spektraStatusText = status) } }
+            )
+            val srcTag = if (state.isRawSource) "14-bit RAW 高速预览" else "JPG 线性还原"
+            _watermarkState.update {
+                it.copy(spektraStatusText = "${it.spektraDeviceName.ifBlank { "Vulkan GPU" }} · $srcTag")
             }
+            return@withContext res.onFailure { err ->
+                _watermarkState.update { it.copy(spektraError = err.localizedMessage ?: "暗房导出渲染失败") }
+            }.getOrNull()
         }
 
         // Fast interactive live preview (capped <= 1600px, deterministic viewing-surround adaptation!)
@@ -3825,9 +3780,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         lastAppliedSpektraParams = p
 
+        // Preview source is already capped to <=1600px/1800px; render with "full" tier so shader precision,
+        // halation/diffusion, and tone match 36.4MP export 100% identically!
         val bmp = SpektraNativeBridge.nativeRenderToBitmap(
             handle = handle,
-            tier = "live",
+            tier = "full",
             reprintOnly = printOnlyDelta,
             surroundMode = surroundMode
         )
@@ -3846,55 +3803,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bmp
     }
 
-    /**
-     * Optical pre-emulsion Wratten 85B white-balance shift for 14-bit RAW on Tungsten cinema stocks:
-     * Because the K-1 already balanced scene light near D65, a restrained +24 Mired warming shift
-     * BEFORE 3200K emulsion exposure neutralizes cyan-blue cast while keeping paper whites clean (zero yellow wash!).
-     */
-    private fun resolveEffectiveRawWb(state: WatermarkEditorState): Triple<Boolean, Float, Float> {
-        val p = state.spektraParams
-        val baseK = if (p.rawCustomWb) p.rawTempKelvin else state.asShotTempKelvin
-        val baseT = if (p.rawCustomWb) p.rawTint else state.asShotTint
-        if (!state.isRawSource || !p.tungsten85bActive) {
-            return Triple(p.rawCustomWb, baseK, baseT)
-        }
-        val mired0 = 1_000_000f / baseK.coerceIn(2200f, 12000f)
-        val warmedK = (1_000_000f / (mired0 - 24f).coerceAtLeast(88f)).coerceIn(2400f, 11000f)
-        val warmedT = (baseT + 2.5f).coerceIn(-100f, 100f)
-        return Triple(true, warmedK, warmedT)
-    }
+    private fun resolveEffectiveRawWb(state: WatermarkEditorState): Triple<Boolean, Float, Float> =
+        DarkroomPipelineEngine.resolveEffectiveRawWb(state)
 
-    /**
-     * Couples realistic film photochemistry into linear-light finishing:
-     * - Wratten 85B: on 14-bit RAW it already ran pre-emulsion in LibRaw; on JPG it applies a calibrated
-     *   +0.22 temperature / +0.03 tint linear-light neutralization (replaces the overly yellow +0.56 shift).
-     * - Push (+1/+2): steeper H&D contrast, firmer blacks, gentle highlight restraint.
-     * - Pull (-1): softer contrast, lifted open shadows, silky highlight roll-off.
-     */
-    private fun resolveEffectivePostTone(state: WatermarkEditorState): PostToneConfig {
-        if (state.colorGradeMode != ColorGradeMode.SPEKTRA_DARKROOM) return state.postTone
-        val spkP = state.spektraParams
-        val needJpg85b = spkP.tungsten85bActive && !state.isRawSource
-        val pushStops = spkP.pushPullStops.coerceIn(-1, 2)
-        if (!needJpg85b && pushStops == 0) return state.postTone
-
-        val pushF = pushStops.toFloat()
-        val addTemp = if (needJpg85b) 0.22f else 0f
-        val addTint = if (needJpg85b) 0.03f else 0f
-        val addContrast = pushF * 0.12f
-        val addBlacks = if (pushStops > 0) -pushF * 0.07f else 0f
-        val addShadows = if (pushStops < 0) 0.10f else 0f
-        val addHighlights = if (pushStops < 0) -0.08f else if (pushStops > 0) -pushF * 0.04f else 0f
-
-        return state.postTone.copy(
-            temperature = (state.postTone.temperature + addTemp).coerceIn(-1f, 1f),
-            tint = (state.postTone.tint + addTint).coerceIn(-1f, 1f),
-            contrast = (state.postTone.contrast + addContrast).coerceIn(-1f, 1f),
-            blacks = (state.postTone.blacks + addBlacks).coerceIn(-1f, 1f),
-            shadows = (state.postTone.shadows + addShadows).coerceIn(-1f, 1f),
-            highlights = (state.postTone.highlights + addHighlights).coerceIn(-1f, 1f)
-        )
-    }
+    private fun resolveEffectivePostTone(state: WatermarkEditorState): PostToneConfig =
+        DarkroomPipelineEngine.resolveEffectivePostTone(state)
 
     private fun buildPreToneCacheKey(state: WatermarkEditorState): String {
         return buildString {
@@ -4136,6 +4049,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val maxEdge = if (baseConfig.highQualityExport) null else 2560
             var successCount = 0
             var cancelled = false
+            watermarkRenderJob?.cancel()
             releaseSpektraSession()
             enterExclusiveTransferMode("批量暗房出片 (${chosen.size} 张)", "正在拉取并处理相机照片...")
             try {
@@ -4209,18 +4123,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val exif = enrichExifWithManualLens(mergeExif(fileExif, apiExif))
                         val photoCfg = WatermarkConfig.fromExif(exif, baseConfig)
 
-                        val working = if (maxEdge != null) scaleBitmapToMaxEdge(bmp, maxEdge) else bmp
-                        val graded: Bitmap = if (useSpektra) {
-                            SpektraNativeBridge.nativeRenderBitmapFullTiled(working, batchSpektraJson, surroundMode) ?: working
-                        } else {
-                            CubeLutEngine.applyLut(working, lutPreset, lutIntensity)
-                        }
-
-                        val cropped = ImageCropStraighten.apply(graded, cropRatioOnly)
-                        val toned = PostDarkroomAdjuster.apply(
-                            cropped, jpgBatchPostTone, photoCfg.showVintageDateImprint, photoCfg.dateTime
+                        val rendered = DarkroomPipelineEngine.renderBatchBitmap(
+                            sourceBitmap = bmp,
+                            useSpektra = useSpektra,
+                            batchSpektraJson = batchSpektraJson,
+                            surroundMode = surroundMode,
+                            lutPreset = lutPreset,
+                            lutIntensity = lutIntensity,
+                            cropConfig = cropRatioOnly,
+                            effectivePostTone = jpgBatchPostTone,
+                            watermarkConfig = photoCfg,
+                            maxLongEdge = maxEdge
                         )
-                        val rendered = if (photoCfg.watermarkEnabled) PentaxWatermarkRenderer.render(toned, photoCfg) else toned
                         val tag = if (useSpektra) state.spektraParams.filmStockId else "lut"
                         val outName = "${photo.baseName}_PENTAX_${tag}.jpg"
                         val res = MediaStoreSaver.saveBitmapAsJpeg(
@@ -4230,11 +4144,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             artist = photoCfg.signature,
                             copyright = photoCfg.copyrightNotice
                         )
-                        if (rendered !== toned) rendered.recycle()
-                        if (toned !== cropped) toned.recycle()
-                        if (cropped !== graded) cropped.recycle()
-                        if (graded !== working) graded.recycle()
-                        if (working !== bmp) working.recycle()
+                        if (rendered !== bmp) rendered.recycle()
                         bmp.recycle()
                         if (res.isSuccess) successCount++
                     } catch (_: Throwable) {
@@ -4272,6 +4182,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val maxEdge = if (baseConfig.highQualityExport) null else 2560
             var successCount = 0
             var cancelled = false
+            watermarkRenderJob?.cancel()
             releaseSpektraSession()
             try {
             uris.forEachIndexed { idx, uri ->
@@ -4283,18 +4194,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val exif = enrichExifWithManualLens(PentaxExifReader.parse(bytes))
                     val photoCfg = WatermarkConfig.fromExif(exif, baseConfig)
 
-                    val working = if (maxEdge != null) scaleBitmapToMaxEdge(bmp, maxEdge) else bmp
-                    val graded: Bitmap = if (useSpektra) {
-                        SpektraNativeBridge.nativeRenderBitmapFullTiled(working, batchSpektraJson, surroundMode) ?: working
-                    } else {
-                        CubeLutEngine.applyLut(working, lutPreset, lutIntensity)
-                    }
-
-                    val cropped = ImageCropStraighten.apply(graded, cropRatioOnly)
-                    val toned = PostDarkroomAdjuster.apply(
-                        cropped, jpgBatchPostTone, photoCfg.showVintageDateImprint, photoCfg.dateTime
+                    val rendered = DarkroomPipelineEngine.renderBatchBitmap(
+                        sourceBitmap = bmp,
+                        useSpektra = useSpektra,
+                        batchSpektraJson = batchSpektraJson,
+                        surroundMode = surroundMode,
+                        lutPreset = lutPreset,
+                        lutIntensity = lutIntensity,
+                        cropConfig = cropRatioOnly,
+                        effectivePostTone = jpgBatchPostTone,
+                        watermarkConfig = photoCfg,
+                        maxLongEdge = maxEdge
                     )
-                    val rendered = if (photoCfg.watermarkEnabled) PentaxWatermarkRenderer.render(toned, photoCfg) else toned
                     val outName = "PENTAX_BATCH_${System.currentTimeMillis() % 100000}_${idx + 1}.jpg"
                     val res = MediaStoreSaver.saveBitmapAsJpeg(
                         ctx, rendered, outName,
@@ -4303,11 +4214,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         artist = photoCfg.signature,
                         copyright = photoCfg.copyrightNotice
                     )
-                    if (rendered !== toned) rendered.recycle()
-                    if (toned !== cropped) toned.recycle()
-                    if (cropped !== graded) cropped.recycle()
-                    if (graded !== working) graded.recycle()
-                    if (working !== bmp) working.recycle()
+                    if (rendered !== bmp) rendered.recycle()
                     bmp.recycle()
                     if (res.isSuccess) successCount++
                 } catch (_: Exception) {
@@ -4357,6 +4264,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeState = _watermarkState.value
                 }
 
+                watermarkRenderJob?.cancel()
                 releaseSpektraSession()
 
                 val camPhoto = activeState.sourceCameraPhoto
@@ -4449,6 +4357,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _watermarkState.update { it.copy(isSharing = true) }
             var finalBitmap: Bitmap? = null
             try {
+                watermarkRenderJob?.cancel()
                 val pair = renderFullPipeline(state, isExport = true, exportMaxEdgeOverride = 2400)
                 val shareBmp = pair?.first
                 finalBitmap = shareBmp
@@ -4457,7 +4366,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 val baseName = state.sourceFileName.substringBeforeLast('.')
-                val result = PhotoShareHelper.shareBitmap(getApplication(), shareBmp, "${baseName}_PENTAX.jpg")
+                val exifToWrite = buildExportExif(state.config)
+                val result = PhotoShareHelper.shareBitmap(
+                    context = getApplication(),
+                    bitmap = shareBmp,
+                    fileName = "${baseName}_PENTAX.jpg",
+                    exifToEmbed = exifToWrite,
+                    artist = state.config.signature,
+                    copyright = state.config.copyrightNotice
+                )
                 result.onFailure { showToast("调起分享失败: ${it.localizedMessage}") }
             } catch (t: Throwable) {
                 showToast("分享失败: ${t.localizedMessage ?: t.javaClass.simpleName}")

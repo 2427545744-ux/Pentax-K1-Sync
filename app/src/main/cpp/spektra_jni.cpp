@@ -109,23 +109,30 @@ inline float eval_surround_luma(float l, const StaticSurroundCal& cal) {
     return std::clamp(soft_shoulder_f(base * cal.gain), 0.0f, 1.0f);
 }
 
-void compute_hist_p50(const std::array<uint64_t, 256>& hist, uint64_t total, float& outP50) {
-    if (total == 0) { outP50 = 0.45f; return; }
+void compute_hist_p50_p80(const std::array<uint64_t, 256>& hist, uint64_t total, float& outP50, float& outP80) {
+    if (total == 0) { outP50 = 0.45f; outP80 = 0.72f; return; }
     const uint64_t t50 = (total * 50ULL) / 100ULL;
+    const uint64_t t80 = (total * 80ULL) / 100ULL;
     uint64_t acc = 0;
+    bool got50 = false;
+    outP50 = 0.45f;
+    outP80 = 0.72f;
     for (int i = 0; i < 256; ++i) {
         acc += hist[static_cast<size_t>(i)];
-        if (acc >= t50) {
+        if (!got50 && acc >= t50) {
             outP50 = static_cast<float>(i) / 255.0f;
+            got50 = true;
+        }
+        if (acc >= t80) {
+            outP80 = static_cast<float>(i) / 255.0f;
             return;
         }
     }
-    outP50 = 0.45f;
 }
 
 // Unified BT.709 integer luminance weights: (54*R + 183*G + 19*B) >> 8
-void compute_rgba16_p50_bt709(
-    const uint16_t* rgba16, uint32_t w, uint32_t h, uint32_t stridePx, float& outP50
+void compute_rgba16_p50_p80_bt709(
+    const uint16_t* rgba16, uint32_t w, uint32_t h, uint32_t stridePx, float& outP50, float& outP80
 ) {
     std::array<uint64_t, 256> hist{};
     uint64_t total = 0;
@@ -142,7 +149,7 @@ void compute_rgba16_p50_bt709(
             total++;
         }
     }
-    compute_hist_p50(hist, total, outP50);
+    compute_hist_p50_p80(hist, total, outP50, outP80);
 }
 
 inline void write_rgba16_row_to_argb8888(
@@ -288,7 +295,8 @@ bool decode_raw_fast_half_size(
     p.bright = 1.0f;
     p.use_camera_wb = 1;
     p.use_auto_wb = 0;
-    p.use_camera_matrix = 1;
+    // use_camera_matrix = 3: ALWAYS use DNG embedded ColorMatrix even when use_camera_wb = 0 (custom RAW WB / 85B)!
+    p.use_camera_matrix = 3;
     // Strictly match upstream spk::io::decode_raw_compatible (p.highlight = 0 -> dmin WB scaling)
     p.highlight = 0;
 
@@ -358,15 +366,22 @@ void downsample_rgb(
     dstW = std::max(16u, static_cast<uint32_t>(std::lround(srcW * scale)));
     dstH = std::max(16u, static_cast<uint32_t>(std::lround(srcH * scale)));
     dst.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 3u);
+    const uint32_t stepY = std::max(1u, srcH / dstH);
+    const uint32_t stepX = std::max(1u, srcW / dstW);
+    const uint32_t offY = stepY / 2u;
+    const uint32_t offX = stepX / 2u;
     for (uint32_t y = 0; y < dstH; ++y) {
-        const uint32_t sy = std::min(srcH - 1u, static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / dstH));
-        const float* sRow = src + static_cast<size_t>(sy) * srcW * 3u;
+        const uint32_t sy0 = std::min(srcH - 1u, static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / dstH));
+        const uint32_t sy1 = std::min(srcH - 1u, sy0 + offY);
+        const float* sRow0 = src + static_cast<size_t>(sy0) * srcW * 3u;
+        const float* sRow1 = src + static_cast<size_t>(sy1) * srcW * 3u;
         float* dRow = dst.data() + static_cast<size_t>(y) * dstW * 3u;
         for (uint32_t x = 0; x < dstW; ++x) {
-            const uint32_t sx = std::min(srcW - 1u, static_cast<uint32_t>((static_cast<uint64_t>(x) * srcW) / dstW));
-            dRow[3u * x]     = sRow[3u * sx];
-            dRow[3u * x + 1] = sRow[3u * sx + 1];
-            dRow[3u * x + 2] = sRow[3u * sx + 2];
+            const uint32_t sx0 = std::min(srcW - 1u, static_cast<uint32_t>((static_cast<uint64_t>(x) * srcW) / dstW));
+            const uint32_t sx1 = std::min(srcW - 1u, sx0 + offX);
+            dRow[3u * x]     = 0.25f * (sRow0[3u * sx0]     + sRow0[3u * sx1]     + sRow1[3u * sx0]     + sRow1[3u * sx1]);
+            dRow[3u * x + 1] = 0.25f * (sRow0[3u * sx0 + 1] + sRow0[3u * sx1 + 1] + sRow1[3u * sx0 + 1] + sRow1[3u * sx1 + 1]);
+            dRow[3u * x + 2] = 0.25f * (sRow0[3u * sx0 + 2] + sRow0[3u * sx1 + 2] + sRow1[3u * sx0 + 2] + sRow1[3u * sx1 + 2]);
         }
     }
 }
@@ -434,8 +449,9 @@ void prepare_multiband_export(
         std::vector<uint16_t> autoRefPx;
         uint32_t rw = 0, rh = 0;
         float targetAutoP50 = -1.0f;
+        float targetAutoP80 = -1.0f;
         if (renderProxyRgba16(autoRefParams, autoRefPx, rw, rh)) {
-            compute_rgba16_p50_bt709(autoRefPx.data(), rw, rh, rw, targetAutoP50);
+            compute_rgba16_p50_p80_bt709(autoRefPx.data(), rw, rh, rw, targetAutoP50, targetAutoP80);
         }
 
         char* openRep = nullptr;
@@ -451,7 +467,7 @@ void prepare_multiband_export(
                 if (spk::Json::parse(solveReply, parsed, perr) && parsed.is_object()) {
                     const spk::Json& sp = parsed.has("solved_params") ? parsed.at("solved_params") : parsed;
                     if (sp.at("exposure_compensation_ev").is_number()) {
-                        curEv = std::clamp(sp.at("exposure_compensation_ev").as_double(0.0) + initialUserEv, -8.0, 8.0);
+                        curEv = std::clamp(sp.at("exposure_compensation_ev").as_double(0.0), -8.0, 8.0);
                     }
                 }
             }
@@ -463,7 +479,12 @@ void prepare_multiband_export(
         baseParams.set("auto_exposure", spk::Json(false));
         baseParams.set("exposure_compensation_ev", spk::Json(curEv));
 
-        if (targetAutoP50 >= 0.004f && targetAutoP50 <= 0.96f) {
+        // Joint P50 + P80 damped convergence: stable on dark night scenes (uses P80 when P50 is crushed)
+        // AND bright snow scenes (uses P50 when P80 approaches shoulder)!
+        if (targetAutoP50 >= 0.0f && targetAutoP80 >= 0.01f) {
+            const float targetAnchor = (targetAutoP50 < 0.06f)
+                ? targetAutoP80
+                : ((targetAutoP80 > 0.88f) ? targetAutoP50 : (0.65f * targetAutoP50 + 0.35f * targetAutoP80));
             spk::Json testParams = baseParams;
             testParams.set("glare_active", spk::Json(false));
             testParams.set("leak_kind", spk::Json(std::string("off")));
@@ -471,11 +492,14 @@ void prepare_multiband_export(
                 std::vector<uint16_t> testPx;
                 uint32_t tw = 0, th = 0;
                 if (!renderProxyRgba16(testParams, testPx, tw, th)) break;
-                float testP50 = 0.45f;
-                compute_rgba16_p50_bt709(testPx.data(), tw, th, tw, testP50);
-                if (std::abs(testP50 - targetAutoP50) < 0.010f) break;
+                float testP50 = 0.45f, testP80 = 0.72f;
+                compute_rgba16_p50_p80_bt709(testPx.data(), tw, th, tw, testP50, testP80);
+                const float testAnchor = (targetAutoP50 < 0.06f)
+                    ? testP80
+                    : ((targetAutoP80 > 0.88f) ? testP50 : (0.65f * testP50 + 0.35f * testP80));
+                if (std::abs(testAnchor - targetAnchor) < 0.009f) break;
                 const double deltaEv = std::clamp(
-                    2.2 * std::log2(double(std::max(0.004f, targetAutoP50)) / double(std::max(0.004f, testP50))) * 0.85,
+                    2.2 * std::log2(double(std::max(0.008f, targetAnchor)) / double(std::max(0.008f, testAnchor))) * 0.85,
                     -2.5, 2.5
                 );
                 curEv = std::clamp(curEv + deltaEv, -8.0, 8.0);
@@ -533,7 +557,7 @@ jobject render_full_rgb_tiled(
     const StaticSurroundCal cal = make_static_surround_cal(surroundMode);
     spk::Json baseParams = build_open_params_obj(paramsIn, isLinearProphoto);
     const uint64_t totalPixels = static_cast<uint64_t>(W) * static_cast<uint64_t>(H);
-    constexpr uint64_t kMaxBandPixels = 5500000ULL;
+    constexpr uint64_t kMaxBandPixels = 6500000ULL;
 
     if (totalPixels <= kMaxBandPixels) {
         spk_image img{};
@@ -602,7 +626,7 @@ jobject render_full_rgb_tiled(
         return nullptr;
     }
 
-    const uint32_t halo = (W > 9000u) ? 64u : 128u;
+    const uint32_t halo = (W > 9000u) ? 96u : 192u;
     const uint32_t maxBandH = std::max(256u, static_cast<uint32_t>(kMaxBandPixels / std::max(1u, W)));
     const uint32_t coreH = (maxBandH > 2u * halo + 64u) ? (maxBandH - 2u * halo) : std::max(128u, maxBandH / 2u);
 
@@ -886,7 +910,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
     const uint32_t W = srcInfo.width;
     const uint32_t H = srcInfo.height;
     const uint64_t totalPixels = static_cast<uint64_t>(W) * static_cast<uint64_t>(H);
-    constexpr uint64_t kMaxBandPixels = 5500000ULL;
+    constexpr uint64_t kMaxBandPixels = 6500000ULL;
     const std::string paramsIn = jstring_to_utf8(env, jParamsJson);
 
     void* srcPixels = nullptr;
@@ -920,15 +944,23 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
     const uint32_t calW = std::max(16u, static_cast<uint32_t>(std::lround(W * sc)));
     const uint32_t calH = std::max(16u, static_cast<uint32_t>(std::lround(H * sc)));
     std::vector<float> calRgb(static_cast<size_t>(calW) * static_cast<size_t>(calH) * 3u);
+    const uint32_t stepY = std::max(1u, H / calH);
+    const uint32_t stepX = std::max(1u, W / calW);
+    const uint32_t offY = stepY / 2u;
+    const uint32_t offX = stepX / 2u;
+    constexpr float inv255x4 = 0.25f / 255.0f;
     for (uint32_t y = 0; y < calH; ++y) {
-        const uint32_t sy = std::min(H - 1u, static_cast<uint32_t>((uint64_t(y) * H) / calH));
-        const uint8_t* sRow = srcBase + static_cast<size_t>(sy) * srcInfo.stride;
+        const uint32_t sy0 = std::min(H - 1u, static_cast<uint32_t>((uint64_t(y) * H) / calH));
+        const uint32_t sy1 = std::min(H - 1u, sy0 + offY);
+        const uint8_t* sRow0 = srcBase + static_cast<size_t>(sy0) * srcInfo.stride;
+        const uint8_t* sRow1 = srcBase + static_cast<size_t>(sy1) * srcInfo.stride;
         float* dRow = calRgb.data() + static_cast<size_t>(y) * calW * 3u;
         for (uint32_t x = 0; x < calW; ++x) {
-            const uint32_t sx = std::min(W - 1u, static_cast<uint32_t>((uint64_t(x) * W) / calW));
-            dRow[3u * x]     = static_cast<float>(sRow[4u * sx])     * inv255;
-            dRow[3u * x + 1] = static_cast<float>(sRow[4u * sx + 1]) * inv255;
-            dRow[3u * x + 2] = static_cast<float>(sRow[4u * sx + 2]) * inv255;
+            const uint32_t sx0 = std::min(W - 1u, static_cast<uint32_t>((uint64_t(x) * W) / calW));
+            const uint32_t sx1 = std::min(W - 1u, sx0 + offX);
+            dRow[3u * x]     = static_cast<float>(uint32_t(sRow0[4u * sx0])     + sRow0[4u * sx1]     + sRow1[4u * sx0]     + sRow1[4u * sx1])     * inv255x4;
+            dRow[3u * x + 1] = static_cast<float>(uint32_t(sRow0[4u * sx0 + 1]) + sRow0[4u * sx1 + 1] + sRow1[4u * sx0 + 1] + sRow1[4u * sx1 + 1]) * inv255x4;
+            dRow[3u * x + 2] = static_cast<float>(uint32_t(sRow0[4u * sx0 + 2]) + sRow0[4u * sx1 + 2] + sRow1[4u * sx0 + 2] + sRow1[4u * sx1 + 2]) * inv255x4;
         }
     }
     LeakDeltaOverlay leakOverlay{};
@@ -954,7 +986,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
         return nullptr;
     }
 
-    const uint32_t halo = (W > 9000u) ? 64u : 128u;
+    const uint32_t halo = (W > 9000u) ? 96u : 192u;
     const uint32_t maxBandH = std::max(256u, static_cast<uint32_t>(kMaxBandPixels / std::max(1u, W)));
     const uint32_t coreH = (maxBandH > 2u * halo + 64u) ? (maxBandH - 2u * halo) : std::max(128u, maxBandH / 2u);
     auto* dstBase = static_cast<uint8_t*>(dstPixels);

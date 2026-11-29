@@ -664,19 +664,23 @@ private fun ToneCurveEditorCanvas(
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onDoubleTap = { tap ->
-                            val w = size.width.toFloat().coerceAtLeast(1f)
-                            val idx = ((tap.x / w) * 4f + 0.5f).toInt().coerceIn(0, 4)
+                            val pad = 10f
+                            val gw = (size.width.toFloat() - pad * 2f).coerceAtLeast(1f)
+                            val idx = ((((tap.x - pad) / gw).coerceIn(0f, 1f)) * 4f + 0.5f).toInt().coerceIn(0, 4)
                             val next = latestPoints.toMutableList()
-                            next[idx] = PostToneConfig.DEFAULT_CURVE[idx]
-                            latestOnChanged(next)
+                            if (idx in next.indices) {
+                                next[idx] = PostToneConfig.DEFAULT_CURVE[idx]
+                                latestOnChanged(next)
+                            }
                         }
                     )
                 }
                 .pointerInput(Unit) {
                     detectDragGestures(
                         onDragStart = { start ->
-                            val w = size.width.toFloat().coerceAtLeast(1f)
-                            activeNode = ((start.x / w) * 4f + 0.5f).toInt().coerceIn(0, 4)
+                            val pad = 10f
+                            val gw = (size.width.toFloat() - pad * 2f).coerceAtLeast(1f)
+                            activeNode = ((((start.x - pad) / gw).coerceIn(0f, 1f)) * 4f + 0.5f).toInt().coerceIn(0, 4)
                         },
                         onDragEnd = { activeNode = -1 },
                         onDragCancel = { activeNode = -1 },
@@ -684,11 +688,14 @@ private fun ToneCurveEditorCanvas(
                             change.consume()
                             val idx = activeNode
                             if (idx in 0..4) {
-                                val h = size.height.toFloat().coerceAtLeast(1f)
-                                val newY = (1f - change.position.y / h).coerceIn(0f, 1f)
+                                val pad = 10f
+                                val gh = (size.height.toFloat() - pad * 2f).coerceAtLeast(1f)
+                                val newY = (1f - ((change.position.y - pad) / gh)).coerceIn(0f, 1f)
                                 val next = latestPoints.toMutableList()
-                                next[idx] = newY
-                                latestOnChanged(next)
+                                if (idx in next.indices) {
+                                    next[idx] = newY
+                                    latestOnChanged(next)
+                                }
                             }
                         }
                     )

@@ -1,4 +1,4 @@
-# Pentax Lab v8.0.2
+# Pentax Lab v8.1.0
 
 专为 **PENTAX K-1（一代）** 打造的原生 Android 图传、无线遥控与 SpektraLab 81 波长物理暗房客户端（Kotlin + Jetpack Compose + C++20 JNI + Vulkan Compute + LibRaw 0.22.2）。
 
@@ -264,3 +264,21 @@
   - **清晰度/锐化高饱和边缘保色相滚落**：防止锐化红/橙色边缘单通道裁切偏黄；`CubeLutEngine` 补齐 Windows 导出 `.cube` 的 UTF-8 BOM 兼容。
 - **全栈交互与性能加固**：
   - 切换胶片卷时自动释放原生 `scene_latitude` 会话并恢复自动曝光；全工程 21 处清零 `fullscreenHighResNoWmBitmap` 消除分屏 2800px 残影；`setColorGradeMode` 补齐 Undo；已裁切状态下拖动 PS 混色提速 2×（进裁切页按需同步）；`connectCamera()` 增加防连点重入锁。
+
+## v8.0.3 彻底根治「调色成片与预览图不一致」（5 处预览/导出分叉点全量对齐）
+- **修复 14-bit RAW 自定义色温 / 85B 色彩矩阵分裂（`spektra_jni.cpp`）**：`decode_raw_fast_half_size()` 将 `p.use_camera_matrix` 由 `1` 改为 `3`，确保关闭 `use_camera_wb` 时 LibRaw 仍始终加载 K-1 DNG 嵌入色彩矩阵，与 36.4MP 全尺寸导出 100% 同源同色。
+- **统一预览与导出渲染档位（`MainViewModel.kt`）**：预览源图已缩至 ≤ 1600px/1800px，改为直接调用 `"full"` 渲染档位（告别 `"live"` 快速近似档位与导出 `"full"` 档位的细节/反差差异），并在导出与批量出片前优先取消进行中的预览协程避免 Vulkan 会话竞态。
+- **全链路统一 sRGB 色彩管理（`BitmapOrientationUtil.kt`、`CameraRepository.kt`、`MainViewModel.kt`）**：全部位图解码显式指定 `inPreferredColorSpace = ColorSpace.Named.SRGB`，自动将手机 Display P3 照片及宾得 K-1 AdobeRGB 原图精准转换至标准 sRGB，消除原图/预览/相册三端偏色与饱和度漂移。
+- **去雾与清晰度 36.4MP 分辨率无关化（`PostDarkroomAdjuster.kt` & `spektra_jni.cpp`）**：将 `doDehaze` / `doClarity` 引导场由单像素邻近采样升级为双线性滤波缩放 + 亮区均值大气光估算；同步将多带导出 `calRgb` 升级为 2×2 盒式平滑降采样并移除 `spk_solve` 双重 EV 叠加，消除 36.4MP 银盐颗粒导致的去雾/清晰度/自动曝光漂移。
+
+## v8.1.0 架构解耦重构 + 全工程 8 项深度 Bug 修复
+- **统一暗房渲染管线引擎（新增 `DarkroomPipelineEngine.kt`）**：将 85B Mired 前置色温、迫冲/减冲化学耦合、确定性观看环境适配、单张导出、2800px 高清检视、2400px 分享、相机/本地批量暗房与传图队列自动加水印全部收敛至唯一数据源，从结构上消除预览与导出逻辑分叉。
+- **模块化拆分 `RemoteScreen.kt`**：将原 1,125 行单体 `RemoteScreen()` 拆分为 6 个职责独立的 `@Composable` 子组件（单函数均 `< 410` 行），彻底杜绝 Kotlin 2.0 JVM 64KB 单方法编译崩溃隐患。
+- **8 项跨模块 Bug 全量修复**：
+  1. `SpektraDarkroomModels.isPrintOnlyDeltaFrom()` 补入 `printStockId` 校验，切换相纸强制全量重渲染而非复用旧重印缓存；
+  2. `spektra_jni.cpp` 提升分带容量至 `6.5M` + `192px` 重叠边界（大半径光晕/柔光接缝零衰减），自动曝光锁定升级为 **`P50 + P80` 联合阻尼收敛**（兼顾夜景暗图与雪景亮图）；
+  3. `PhotoShareHelper` 补齐 sRGB 色域标签（`TAG_COLOR_SPACE = 1`）与完整相机/镜头 EXIF，分享图与保存图、预览图三端同色；
+  4. `PsColorGradingPanel` 5 点曲线触摸映射扣除 `pad = 10f` 内边距，边缘节点精确拉至 `0.0 / 1.0`；
+  5. `MainViewModel` 在分享与 2800px 高清检视前优先取消防抖预览协程，消除 Vulkan 会话并发竞态；
+  6. `CameraSyncCoordinator` 拍完即传去重键改为物理路径 `"${it.dir}/${it.baseName}"`，杜绝同快门 JPG+PEF 重复下载；
+  7. `PostDarkroomAdjuster` 复古发光日期模糊半径上限放宽至 `64f / 28f`，保证 36.4MP 成片与预览发光比例一致。

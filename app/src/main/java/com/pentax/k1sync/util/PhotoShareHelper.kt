@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import androidx.core.content.FileProvider
+import com.pentax.k1sync.model.PhotoExif
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -11,7 +12,14 @@ import java.io.FileOutputStream
 
 object PhotoShareHelper {
 
-    suspend fun shareBitmap(context: Context, bitmap: Bitmap, fileName: String): Result<Unit> =
+    suspend fun shareBitmap(
+        context: Context,
+        bitmap: Bitmap,
+        fileName: String,
+        exifToEmbed: PhotoExif? = null,
+        artist: String = "",
+        copyright: String = ""
+    ): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val shareDir = File(context.cacheDir, "shared").apply { mkdirs() }
@@ -26,6 +34,8 @@ object PhotoShareHelper {
                 FileOutputStream(outFile).use { fos ->
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 95, fos)
                 }
+                // Always embed sRGB ColorSpace tag (TAG_COLOR_SPACE = 1) & EXIF so shared photos match saved/preview colors on P3 screens!
+                MediaStoreSaver.writeExifToFile(outFile, exifToEmbed ?: PhotoExif(), artist, copyright)
 
                 val uri = FileProvider.getUriForFile(
                     context,

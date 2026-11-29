@@ -2,6 +2,7 @@ package com.pentax.k1sync.util
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.graphics.Matrix
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayInputStream
@@ -9,7 +10,8 @@ import java.io.ByteArrayInputStream
 object BitmapOrientationUtil {
 
     fun decodeOrientedBitmap(bytes: ByteArray): Bitmap? {
-        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888; inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB) }
+        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
         val orientation = try {
             ExifInterface(ByteArrayInputStream(bytes))
                 .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
