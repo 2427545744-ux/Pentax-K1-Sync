@@ -732,6 +732,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connectCamera() {
+        if (_isConnecting.value) return
         viewModelScope.launch {
             _isConnecting.value = true
             repo.connectAndFetchStatus()
@@ -1348,6 +1349,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         backgroundRawProgress = null,
                         backgroundRawSpeedText = "",
                         fullscreenHighResBitmap = null,
+                        fullscreenHighResNoWmBitmap = null,
                         sourceFileName = photo.file,
                         config = nextCfg,
                         cropConfig = CropStraightenConfig(),
@@ -1493,6 +1495,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             gradedNoWatermarkBitmap = null,
                         clippingPreviewBitmap = null,
                             fullscreenHighResBitmap = null,
+                            fullscreenHighResNoWmBitmap = null,
                             sourceFileName = rawPhoto.file,
                             config = nextCfg,
                             cropConfig = CropStraightenConfig(),
@@ -1549,6 +1552,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         gradedNoWatermarkBitmap = null,
                         clippingPreviewBitmap = null,
                         fullscreenHighResBitmap = null,
+                        fullscreenHighResNoWmBitmap = null,
                         sourceFileName = rawPhoto.file,
                         colorGradeMode = ColorGradeMode.SPEKTRA_DARKROOM,
                         config = nextCfg,
@@ -1698,6 +1702,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 gradedNoWatermarkBitmap = null,
                         clippingPreviewBitmap = null,
                 fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null,
                 sourceFileName = displayName,
                 config = nextCfg,
                 asShotTempKelvin = asShotWb.first,
@@ -2774,7 +2779,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setColorGradeMode(mode: ColorGradeMode) {
-        _watermarkState.update { it.copy(colorGradeMode = mode) }
+        if (_watermarkState.value.colorGradeMode == mode) return
+        recordStudioHistory()
+        _watermarkState.update {
+            it.copy(
+                colorGradeMode = mode,
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
+            )
+        }
         triggerWatermarkPreview(0L)
     }
 
@@ -2786,9 +2799,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         recordStudioHistory()
         val cur = _watermarkState.value.spektraParams
         val keptCameraFilter = if (stock.isBw) cur.cameraFilter else BwCameraFilter.NONE
+        val restoreAuto = if (cur.sceneLatitudeActive) autoExposureBeforeSceneLat else cur.autoExposure
+        val restoreEv = if (cur.sceneLatitudeActive) 0f else cur.exposureCompEv
         val next = if (stock.isSlide) {
             cur.copy(
                 filmStockId = stock.id, scanFilm = true,
+                autoExposure = restoreAuto,
+                exposureCompEv = restoreEv,
                 cameraFilter = keptCameraFilter,
                 cFilterNeutral = null, mFilterNeutral = null, yFilterNeutral = null,
                 mFilterShift = 0f, yFilterShift = 0f,
@@ -2798,6 +2815,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             cur.copy(
                 filmStockId = stock.id, scanFilm = false,
+                autoExposure = restoreAuto,
+                exposureCompEv = restoreEv,
                 tungsten85bActive = if (stock.isTungsten) cur.tungsten85bActive else false,
                 printStockId = stock.defaultPrintPaperId ?: cur.printStockId,
                 cameraFilter = keptCameraFilter,
@@ -2806,9 +2825,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 sceneLatitudeActive = false, sceneLatitudeDeltaJson = null
             )
         }
-        val hadCustomNeutral = cur.cFilterNeutral != null || cur.mFilterNeutral != null || cur.yFilterNeutral != null
-        if (hadCustomNeutral) {
-            // Engine carries previously-written c/m/y_filter_neutral across stock switches; recreate clean session
+        val hadStickySessionParams = cur.sceneLatitudeActive ||
+            cur.cFilterNeutral != null || cur.mFilterNeutral != null || cur.yFilterNeutral != null
+        if (hadStickySessionParams) {
             releaseSpektraSession()
         }
         _watermarkState.update { it.copy(spektraParams = next, showAllStocksPicker = false, fullscreenHighResBitmap = null, fullscreenHighResNoWmBitmap = null) }
@@ -2870,19 +2889,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePostTone(transform: (PostToneConfig) -> PostToneConfig) {
         recordStudioHistory("post_tone")
-        _watermarkState.update { it.copy(postTone = transform(it.postTone), fullscreenHighResBitmap = null) }
+        _watermarkState.update { it.copy(postTone = transform(it.postTone), fullscreenHighResBitmap = null, fullscreenHighResNoWmBitmap = null) }
         triggerWatermarkPreview(16L)
     }
 
     fun resetPostTone() {
         recordStudioHistory()
-        _watermarkState.update { it.copy(postTone = PostToneConfig(), fullscreenHighResBitmap = null) }
+        _watermarkState.update { it.copy(postTone = PostToneConfig(), fullscreenHighResBitmap = null, fullscreenHighResNoWmBitmap = null) }
         triggerWatermarkPreview(0L)
     }
 
     fun applyPsGradePreset(preset: PsGradePreset) {
         recordStudioHistory()
-        _watermarkState.update { it.copy(postTone = preset.config, fullscreenHighResBitmap = null) }
+        _watermarkState.update { it.copy(postTone = preset.config, fullscreenHighResBitmap = null, fullscreenHighResNoWmBitmap = null) }
         triggerWatermarkPreview(0L)
         showToast(if (preset == PsGradePreset.NONE) "已清空全部 PS 混色参数" else "已套用 PS 混色：${preset.label}")
     }
@@ -2973,7 +2992,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sceneLatitudeActive = if (nextAuto) false else st.spektraParams.sceneLatitudeActive,
                     sceneLatitudeDeltaJson = if (nextAuto) null else st.spektraParams.sceneLatitudeDeltaJson
                 ),
-                fullscreenHighResBitmap = null
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
             )
         }
         triggerWatermarkPreview(0L)
@@ -3065,7 +3085,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             sceneLatitudeActive = true,
                             sceneLatitudeDeltaJson = cleanedDeltaStr
                         ),
-                        fullscreenHighResBitmap = null
+                        fullscreenHighResBitmap = null,
+                        fullscreenHighResNoWmBitmap = null
                     )
                 }
                 showToast("已开启场景置位（已自动切换手动锁定 ${"%+.2f".format(targetEv)} EV · 高光拉回 ${"%.1f".format(lat.suggestedHighlightPullBack)}）")
@@ -3175,7 +3196,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     rawTint = cur.rawTint
                 ),
                 postTone = recipe.postTone,
-                fullscreenHighResBitmap = null
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
             )
         }
         triggerWatermarkPreview(0L)
@@ -3222,7 +3244,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 yFilterNeutral = null
                             ),
                             spektraSolving = false,
-                            fullscreenHighResBitmap = null
+                            fullscreenHighResBitmap = null,
+                            fullscreenHighResNoWmBitmap = null
                         )
                     }
                     showToast("已校准胶片曝光 (${"%+.2f".format(evClean)} EV · 保持原厂发色不偏色)")
@@ -3244,7 +3267,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _watermarkState.update { st ->
             st.copy(
                 spektraParams = st.spektraParams.copy(pushPullStops = clamped),
-                fullscreenHighResBitmap = null
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
             )
         }
         triggerWatermarkPreview(20L)
@@ -3263,7 +3287,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _watermarkState.update { st ->
             st.copy(
                 spektraParams = st.spektraParams.copy(tungsten85bActive = next),
-                fullscreenHighResBitmap = null
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
             )
         }
         triggerWatermarkPreview(15L)
@@ -3291,7 +3316,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _watermarkState.update { st ->
             st.copy(
                 spektraParams = st.spektraParams.copy(displayToneCalibrate = next),
-                fullscreenHighResBitmap = null
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
             )
         }
         triggerWatermarkPreview(0L)
@@ -3317,7 +3343,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sceneLatitudeActive = false,
                     sceneLatitudeDeltaJson = null
                 ),
-                fullscreenHighResBitmap = null
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
             )
         }
         triggerWatermarkPreview(0L)
@@ -3349,7 +3376,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _watermarkState.update {
             it.copy(
                 cropConfig = it.cropConfig.copy(aspectRatio = ratio, panX = 0f, panY = 0f),
-                fullscreenHighResBitmap = null
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
             )
         }
         triggerWatermarkPreview(35L)
@@ -3387,6 +3415,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         triggerWatermarkPreview(0L)
     }
 
+    fun prepareCropStagePreview() {
+        val st = _watermarkState.value
+        val base = cachedUnCroppedPreToneBitmap
+        if (base == null || base.isRecycled) return
+        val effTone = resolveEffectivePostTone(st)
+        viewModelScope.launch {
+            val gradedUncropped = if (effTone.isIdentity) {
+                base.copy(Bitmap.Config.ARGB_8888, false)
+            } else {
+                PostDarkroomAdjuster.apply(source = base, tone = effTone, showVintageDate = false)
+            }
+            _watermarkState.update { it.copy(unCroppedGradedBitmap = gradedUncropped) }
+        }
+    }
+
     fun rotateQuarterTurn() {
         recordStudioHistory()
         _watermarkState.update {
@@ -3396,7 +3439,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     panX = 0f,
                     panY = 0f
                 ),
-                fullscreenHighResBitmap = null
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
             )
         }
         triggerWatermarkPreview(20L)
@@ -3404,7 +3448,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetCropAndStraighten() {
         recordStudioHistory()
-        _watermarkState.update { it.copy(cropConfig = CropStraightenConfig(), fullscreenHighResBitmap = null) }
+        _watermarkState.update { it.copy(cropConfig = CropStraightenConfig(), fullscreenHighResBitmap = null, fullscreenHighResNoWmBitmap = null) }
         triggerWatermarkPreview(20L)
     }
 
@@ -3425,8 +3469,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         fullscreenHighResNoWmBitmap = hdNoWmBmp ?: it.fullscreenHighResNoWmBitmap
                     )
                 }
-                if (bmp != null) {
-                    showToast("高清局部检视已就绪 (${bmp.width}×${bmp.height})，可放大至 8× 查看细节")
+                if (hdFinalBmp != null) {
+                    showToast("高清局部检视已就绪 (${hdFinalBmp.width}×${hdFinalBmp.height})，可放大至 8× 查看细节")
                 } else {
                     showToast("高清检视渲染失败，请重试")
                 }
@@ -3566,6 +3610,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         backgroundRawProgress = null,
                         backgroundRawSpeedText = "",
                         fullscreenHighResBitmap = null,
+                        fullscreenHighResNoWmBitmap = null,
                         sourceFileName = resolveUriDisplayName(uri).ifBlank { "PENTAX_${System.currentTimeMillis() % 100000}.jpg" },
                         config = nextConfig,
                         cropConfig = CropStraightenConfig(),
@@ -3658,6 +3703,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 gradedNoWatermarkBitmap = null,
                         clippingPreviewBitmap = null,
                 fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null,
                 sourceFileName = displayName,
                 colorGradeMode = ColorGradeMode.SPEKTRA_DARKROOM,
                 config = nextCfg,
@@ -3937,20 +3983,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         if (!isCachedBase && cropped !== src && toned !== cropped) cropped.recycle()
 
-        // Ensure interactive Crop stage ALWAYS displays full PS Color Grading (B&W, curves, color balance, film density)!
+        // Fast 1ms copy when uncropped; when already cropped, avoid doubling PS slider latency and let
+        // `prepareCropStagePreview()` apply full PS Color Grading on-demand when user opens the Crop tab!
         val unCroppedCopyForUi: Bitmap? = if (!isExport && overrideSourceBitmap == null) {
             if (state.cropConfig.isIdentity && !state.config.showVintageDateImprint) {
                 toned.copy(Bitmap.Config.ARGB_8888, false)
-            } else if (unCroppedPreTone != null && !unCroppedPreTone.isRecycled) {
-                if (effectivePostTone.isIdentity) {
-                    unCroppedPreTone.copy(Bitmap.Config.ARGB_8888, false)
-                } else {
-                    PostDarkroomAdjuster.apply(
-                        source = unCroppedPreTone,
-                        tone = effectivePostTone,
-                        showVintageDate = false
-                    )
-                }
+            } else if (unCroppedPreTone != null && !unCroppedPreTone.isRecycled && effectivePostTone.isIdentity) {
+                unCroppedPreTone.copy(Bitmap.Config.ARGB_8888, false)
             } else null
         } else null
 
@@ -4303,7 +4342,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (initialState.sourceBitmap == null && !initialState.isRawSource) { showToast("请先选择一张照片或 RAW"); return }
         if (initialState.isSaving) return
         viewModelScope.launch {
-            _watermarkState.update { it.copy(isSaving = true, fullscreenHighResBitmap = null) }
+            _watermarkState.update { it.copy(isSaving = true, fullscreenHighResBitmap = null, fullscreenHighResNoWmBitmap = null) }
             var pulledFullBmp: Bitmap? = null
             var finalBitmap: Bitmap? = null
             var activeState = initialState
@@ -4313,7 +4352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (activeState.pendingRawPhoto != null && bgJob != null && bgJob.isActive) {
                     showToast("正在等待后台 14-bit 真 RAW 传输完成以输出全分辨率成片...")
                     bgJob.join()
-                    // Give upgraded preview a brief pass so previewCalSnap matches the real RAW
+                    // Wait for upgraded preview pass before exporting full-res RAW
                     watermarkRenderJob?.join()
                     activeState = _watermarkState.value
                 }

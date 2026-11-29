@@ -689,7 +689,8 @@ object PostDarkroomAdjuster {
             val densityVal = tone.colorDensity.coerceIn(0f, 1f)
             val doDensity = densityVal >= 0.01f
             val vib = tone.vibrance.coerceIn(-1f, 1f)
-            val satMult = (1f + tone.saturation.coerceIn(-1f, 1f) * 0.75f).coerceAtLeast(0f)
+            val rawSat = tone.saturation.coerceIn(-1f, 1f)
+            val satMult = if (rawSat < 0f) (1f + rawSat).coerceAtLeast(0f) else (1f + rawSat * 0.75f)
 
             val tempVal = tone.temperature.coerceIn(-1f, 1f)
             val tintVal = tone.tint.coerceIn(-1f, 1f)
@@ -751,7 +752,7 @@ object PostDarkroomAdjuster {
                     val sCurve = v * v * (3f - 2f * v)
                     v = if (ct > 0f) v + (sCurve - v) * (ct * 0.85f) else v + (0.5f - v) * (-ct * 0.42f)
                 }
-                toneLut[i] = v.coerceIn(0f, 1f)
+                toneLut[i] = if (i > 0) max(toneLut[i - 1], v.coerceIn(0f, 1f)) else v.coerceIn(0f, 1f)
 
                 val blackAnchor = smoothstep(0.0f, 0.085f, lv)
                 val whiteAnchor = 1f - smoothstep(0.90f, 1.0f, lv)
@@ -844,14 +845,30 @@ object PostDarkroomAdjuster {
 
                 if (doTone) {
                     val lumaIn = (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
-                    val lumaIdx = (lumaIn * 255f + 0.5f).toInt().coerceIn(0, 255)
-                    val lumaOut = toneLut[lumaIdx]
-                    if (lumaIn > 0.002f) {
-                        val ratio = (lumaOut / lumaIn).coerceIn(0.25f, 3.2f)
-                        var nr = r * ratio
-                        var ng = g * ratio
-                        var nb = b * ratio
-                        // Hue-preserving highlight roll-off: prevents saturated reds->yellow or blues->cyan on lift!
+                    val fIdx = lumaIn * 255f
+                    val i0 = fIdx.toInt().coerceIn(0, 255)
+                    val i1 = (i0 + 1).coerceAtMost(255)
+                    val lumaOut = toneLut[i0] + (toneLut[i1] - toneLut[i0]) * (fIdx - i0)
+                    val deltaL = lumaOut - lumaIn
+                    if (abs(deltaL) > 1e-5f) {
+                        var nr: Float
+                        var ng: Float
+                        var nb: Float
+                        if (deltaL > 0f) {
+                            // Convex additive-to-multiplicative blend: both branches share exact luma == lumaOut,
+                            // completely eliminating shadow solarization rings & shadow chroma noise amplification!
+                            val wMul = smoothstep(0.02f, 0.16f, lumaIn)
+                            val invW = 1f - wMul
+                            val ratio = lumaOut / lumaIn.coerceAtLeast(0.02f)
+                            nr = (r + deltaL) * invW + (r * ratio) * wMul
+                            ng = (g + deltaL) * invW + (g * ratio) * wMul
+                            nb = (b + deltaL) * invW + (b * ratio) * wMul
+                        } else {
+                            val ratio = if (lumaIn > 1e-5f) (lumaOut / lumaIn).coerceIn(0f, 1f) else 0f
+                            nr = r * ratio
+                            ng = g * ratio
+                            nb = b * ratio
+                        }
                         val maxT = max(nr, max(ng, nb))
                         if (maxT > 1f) {
                             val blend = ((1f - lumaOut) / (maxT - lumaOut).coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
@@ -862,11 +879,6 @@ object PostDarkroomAdjuster {
                         r = nr.coerceIn(0f, 1f)
                         g = ng.coerceIn(0f, 1f)
                         b = nb.coerceIn(0f, 1f)
-                    } else if (lumaOut > lumaIn) {
-                        val lift = lumaOut - lumaIn
-                        r = (r + lift).coerceIn(0f, 1f)
-                        g = (g + lift).coerceIn(0f, 1f)
-                        b = (b + lift).coerceIn(0f, 1f)
                     }
                 }
 
@@ -972,23 +984,26 @@ object PostDarkroomAdjuster {
                     val maxC = max(r, max(g, b))
                     val minC = min(r, min(g, b))
                     val delta = maxC - minC
-                    if (delta > 0.025f && maxC > 0.08f) {
-                        var hueDeg = when (maxC) {
+                    if (delta > 0.015f && maxC > 0.06f) {
+                        val origHue = when (maxC) {
                             r -> 60f * (((g - b) / delta) % 6f)
                             g -> 60f * (((b - r) / delta) + 2f)
                             else -> 60f * (((r - g) / delta) + 4f)
                         }.let { if (it < 0f) it + 360f else it }
+                        var hueDeg = origHue
                         var satC = delta / maxC
                         var valC = maxC
+                        val deltaGate = smoothstep(0.015f, 0.055f, delta)
                         var modified = false
 
-                        if (doSkin && maxC > 0.12f) {
-                            var dHue = abs(hueDeg - 24f)
+                        if (doSkin) {
+                            var dHue = abs(origHue - 24f)
                             if (dHue > 180f) dHue = 360f - dHue
                             if (dHue < 32f) {
+                                val valGate = smoothstep(0.08f, 0.22f, maxC)
                                 val satGate = ((satC - 0.08f) / 0.18f).coerceIn(0f, 1f) *
                                     (1f - ((satC - 0.78f) / 0.22f).coerceIn(0f, 1f))
-                                val wSkin = (1f - dHue / 32f).pow(1.6f) * satGate
+                                val wSkin = (1f - dHue / 32f).pow(1.6f) * satGate * valGate * deltaGate
                                 if (wSkin > 0.005f) {
                                     valC = (valC * (1f + skinLum * 0.24f * wSkin)).coerceIn(0f, 1f)
                                     satC = (satC * (1f + skinSat * 0.55f * wSkin)).coerceIn(0f, 1f)
@@ -998,9 +1013,9 @@ object PostDarkroomAdjuster {
                         }
 
                         if (doGreen) {
-                            val dGreen = abs(hueDeg - 115f)
+                            val dGreen = abs(origHue - 115f)
                             if (dGreen < 45f) {
-                                val wGreen = (1f - dGreen / 45f).pow(1.5f) * ((satC - 0.08f) / 0.20f).coerceIn(0f, 1f)
+                                val wGreen = (1f - dGreen / 45f).pow(1.5f) * ((satC - 0.08f) / 0.20f).coerceIn(0f, 1f) * deltaGate
                                 if (wGreen > 0.005f) {
                                     hueDeg += greenHueShift * 36f * wGreen
                                     satC = (satC * (1f + greenSat * 0.60f * wGreen)).coerceIn(0f, 1f)
@@ -1010,13 +1025,12 @@ object PostDarkroomAdjuster {
                         }
 
                         if (doBlue) {
-                            val dBlue = abs(hueDeg - 215f)
+                            val dBlue = abs(origHue - 215f)
                             if (dBlue < 45f) {
-                                val wBlue = (1f - dBlue / 45f).pow(1.5f) * ((satC - 0.08f) / 0.20f).coerceIn(0f, 1f)
+                                val wBlue = (1f - dBlue / 45f).pow(1.5f) * ((satC - 0.08f) / 0.20f).coerceIn(0f, 1f) * deltaGate
                                 if (wBlue > 0.005f) {
                                     hueDeg += blueHueShift * 32f * wBlue
                                     valC = (valC * (1f + blueLum * 0.34f * wBlue)).coerceIn(0f, 1f)
-                                    // Filmic polarizer effect: darkening sky blue subtly enriches sky purity instead of turning muddy gray
                                     if (blueLum < -0.02f) {
                                         satC = (satC * (1f + (-blueLum) * 0.20f * wBlue)).coerceIn(0f, 1f)
                                     }
@@ -1085,6 +1099,7 @@ object PostDarkroomAdjuster {
                 var r = ((px ushr 16) and 0xFF) * inv255
                 var g = ((px ushr 8) and 0xFF) * inv255
                 var b = (px and 0xFF) * inv255
+                val lumaDh = 0.2126f * r + 0.7152f * g + 0.0722f * b
                 if (dehazeVal > 0f && smoothDarkSnap != null) {
                     val dwM1 = (dwSnap - 1).coerceAtLeast(1)
                     val dhM1 = (dhSnap - 1).coerceAtLeast(1)
@@ -1096,12 +1111,16 @@ object PostDarkroomAdjuster {
                     val d00 = smoothDarkSnap[sy0 * dwSnap + sx0]; val d10 = smoothDarkSnap[sy0 * dwSnap + sx1]
                     val d01 = smoothDarkSnap[sy1 * dwSnap + sx0]; val d11 = smoothDarkSnap[sy1 * dwSnap + sx1]
                     val veil = (d00 * (1f - wx) + d10 * wx) * (1f - wy) + (d01 * (1f - wx) + d11 * wx) * wy
-                    val t = (1f - dehazeVal * 0.72f * veil).coerceIn(0.32f, 1f)
+                    // Highlight protection: keeps sunlit white shirts & bright clouds clean white instead of turning gray!
+                    val hiProtect = 1f - 0.78f * smoothstep(0.68f, 0.96f, lumaDh)
+                    val t = (1f - dehazeVal * hiProtect * 0.65f * veil).coerceIn(0.38f, 1f)
                     r = ((r - atmRSnap * (1f - t)) / t).coerceIn(0f, 1f)
                     g = ((g - atmGSnap * (1f - t)) / t).coerceIn(0f, 1f)
                     b = ((b - atmBSnap * (1f - t)) / t).coerceIn(0f, 1f)
                 } else if (dehazeVal < 0f) {
-                    val mist = (-dehazeVal) * 0.42f
+                    // Optical mist blooms around lights/midtones while keeping deep night skies dark & contrasty
+                    val mistGate = 0.15f + 0.85f * smoothstep(0.08f, 0.82f, lumaDh)
+                    val mist = (-dehazeVal) * 0.42f * mistGate
                     r = (r * (1f - mist) + atmRSnap * mist).coerceIn(0f, 1f)
                     g = (g * (1f - mist) + atmGSnap * mist).coerceIn(0f, 1f)
                     b = (b * (1f - mist) + atmBSnap * mist).coerceIn(0f, 1f)
@@ -1255,9 +1274,19 @@ object PostDarkroomAdjuster {
                                         val lNew = (lCenter + deltaL).coerceIn(0f, 1f)
                                         if (lCenter > 0.004f) {
                                             val ratio = (lNew / lCenter).coerceIn(0.45f, 1.85f)
-                                            r = (r * ratio).coerceIn(0f, 1f)
-                                            g = (g * ratio).coerceIn(0f, 1f)
-                                            b = (b * ratio).coerceIn(0f, 1f)
+                                            var nr = r * ratio
+                                            var ng = g * ratio
+                                            var nb = b * ratio
+                                            val maxS = max(nr, max(ng, nb))
+                                            if (maxS > 1f) {
+                                                val blend = ((1f - lNew) / (maxS - lNew).coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
+                                                nr = lNew + (nr - lNew) * blend
+                                                ng = lNew + (ng - lNew) * blend
+                                                nb = lNew + (nb - lNew) * blend
+                                            }
+                                            r = nr.coerceIn(0f, 1f)
+                                            g = ng.coerceIn(0f, 1f)
+                                            b = nb.coerceIn(0f, 1f)
                                         } else {
                                             r = (r + deltaL).coerceIn(0f, 1f)
                                             g = (g + deltaL).coerceIn(0f, 1f)

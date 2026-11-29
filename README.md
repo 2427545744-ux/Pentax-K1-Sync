@@ -1,4 +1,4 @@
-# Pentax Lab v8.0.0
+# Pentax Lab v8.0.2
 
 专为 **PENTAX K-1（一代）** 打造的原生 Android 图传、无线遥控与 SpektraLab 81 波长物理暗房客户端（Kotlin + Jetpack Compose + C++20 JNI + Vulkan Compute + LibRaw 0.22.2）。
 
@@ -251,3 +251,16 @@
   - 裁切页 `unCroppedGradedBitmap` 实时包含完整 PS 混色（黑白/曲线/色彩平衡不再消失）；全屏分屏对比滑杆同步接入 2800px 高清图；
   - 相机批量暗房改用干净的 `toBatchExportJson()` 剥离单张专属场景置位，勾选 RAW 时走 **真 14-bit RAW 批处理**；传图队列自动加水印同步接入 Spektra 暗房与迫冲/85B；
   - 遥控 B 门新增原子防连点与防双重 `finishBulb()` 锁；间隔延时准确统计成败帧数并在触发失败时提示。
+
+## v8.0.1 修复 `MainViewModel.kt` 局部高清检视变量名编译报错
+- 修复 `refreshFullscreenHighRes()` 重构后第 3428 行遗留 `bmp` 未同步替换为 `hdFinalBmp` 导致的 Kotlin 编译报错（`Unresolved reference 'bmp'`）。
+
+## v8.0.2 调色像素级仿真排雷 + 全栈深度验证收尾
+- **像素级调色仿真揪出并根治 6 项算法缺陷（`PostDarkroomAdjuster.kt` & `CubeLutEngine.kt`）**：
+  - **彻底消除暗部退灰反相环**：修复抬「黑场 / 阴影」时纯黑（RGB 0）跳变到 18 而 RGB 1 掉回 3 的严重暗部反相断层；改用严格单调 `toneLut` + 线性插值 + 同亮度凸加权（暗部平滑加性提拉无缝过渡到中间调乘性保彩）；
+  - **修复饱和度 `-100%` 无法变纯黑白**：改为非对称响应，`-100%` 严格输出 `0.0` 纯正 BT.709 黑白，`+100%` 保持克制 `1.75×` 防溢色；
+  - **去雾高光保护 & 柔雾光学亮度门控**：正去雾新增高光保护滚落（白衬衫/白云不再发灰变脏），负去雾（柔雾）按局部亮度门控（夜景黑空保持深邃、灯光自然起雾晕）；
+  - **HSL 肤色暗部去断层**：移除 `maxC = 0.12` 与 `delta = 0.025` 硬阈值（消除暗部肤色 `+8 RGB` 色阶断层），并锁定原始色相 `origHue` 防止调绿串进天空蓝；
+  - **清晰度/锐化高饱和边缘保色相滚落**：防止锐化红/橙色边缘单通道裁切偏黄；`CubeLutEngine` 补齐 Windows 导出 `.cube` 的 UTF-8 BOM 兼容。
+- **全栈交互与性能加固**：
+  - 切换胶片卷时自动释放原生 `scene_latitude` 会话并恢复自动曝光；全工程 21 处清零 `fullscreenHighResNoWmBitmap` 消除分屏 2800px 残影；`setColorGradeMode` 补齐 Undo；已裁切状态下拖动 PS 混色提速 2×（进裁切页按需同步）；`connectCamera()` 增加防连点重入锁。

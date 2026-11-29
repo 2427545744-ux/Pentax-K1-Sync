@@ -519,8 +519,10 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                             .border(0.6.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(9.dp))
                             .clickable {
                                 val leavingCrop = (activePanel == StudioPanelTab.CROP && tab != StudioPanelTab.CROP)
+                                val enteringCrop = (activePanel != StudioPanelTab.CROP && tab == StudioPanelTab.CROP)
                                 activePanel = tab
                                 if (leavingCrop) viewModel.commitCropPreview()
+                                if (enteringCrop) viewModel.prepareCropStagePreview()
                             }
                             .padding(horizontal = 11.dp, vertical = 6.dp)
                     ) {

@@ -279,7 +279,7 @@ object CubeLutEngine {
         var cursor = 0
 
         reader.forEachLine { rawLine ->
-            val line = rawLine.substringBefore('#').trim()
+            val line = rawLine.removePrefix("\uFEFF").substringBefore('#').trim()
             if (line.isEmpty()) return@forEachLine
 
             val upper = line.uppercase()

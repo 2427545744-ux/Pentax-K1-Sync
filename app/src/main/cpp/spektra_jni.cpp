@@ -389,7 +389,8 @@ void prepare_multiband_export(
         baseParams.set("grain_seed", spk::Json(double(1337)));
     }
     const bool needAutoExp = baseParams.at("auto_exposure").as_bool(false);
-    const bool hasLightLeak = baseParams.has("leak_kind") && (baseParams.at("leak_kind").dump() != "\"off\"");
+    const std::string leakDump = baseParams.has("leak_kind") ? baseParams.at("leak_kind").dump() : "\"off\"";
+    const bool hasLightLeak = (leakDump.find("off") == std::string::npos && leakDump != "\"\"" && leakDump != "null");
     const double initialUserEv = baseParams.at("exposure_compensation_ev").as_double(0.0);
 
     spk_image calImg{};
@@ -466,7 +467,7 @@ void prepare_multiband_export(
             spk::Json testParams = baseParams;
             testParams.set("glare_active", spk::Json(false));
             testParams.set("leak_kind", spk::Json(std::string("off")));
-            for (int iter = 0; iter < 2; ++iter) {
+            for (int iter = 0; iter < 3; ++iter) {
                 std::vector<uint16_t> testPx;
                 uint32_t tw = 0, th = 0;
                 if (!renderProxyRgba16(testParams, testPx, tw, th)) break;
