@@ -56,6 +56,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -187,6 +188,8 @@ fun RemoteScreen(viewModel: MainViewModel) {
 
         RemoteLiveViewStage(
             cameraInfo = cameraInfo,
+            params = params,
+            manualLens = manualLens,
             liveFrame = liveFrame,
             liveActive = liveActive,
             liveError = liveError,
@@ -225,6 +228,7 @@ fun RemoteScreen(viewModel: MainViewModel) {
             RemoteShotModePanel(
                 cameraInfo = cameraInfo,
                 params = params,
+                manualLens = manualLens,
                 shotMode = shotMode,
                 focusHud = focusHud,
                 aebState = aebState,
@@ -236,6 +240,7 @@ fun RemoteScreen(viewModel: MainViewModel) {
             )
 
             RemoteFieldCalculatorCard(
+                params = params,
                 expanded = showFieldCalc,
                 onToggleExpanded = { showFieldCalc = !showFieldCalc },
                 viewModel = viewModel
@@ -262,6 +267,8 @@ fun RemoteScreen(viewModel: MainViewModel) {
 @Composable
 private fun RemoteLiveViewStage(
     cameraInfo: com.pentax.k1sync.model.CameraInfo,
+    params: ShootingParams,
+    manualLens: Boolean,
     liveFrame: android.graphics.Bitmap?,
     liveActive: Boolean,
     liveError: String?,
@@ -278,6 +285,10 @@ private fun RemoteLiveViewStage(
     onCycleZoom: () -> Unit,
     viewModel: MainViewModel
 ) {
+    val latestZoom by rememberUpdatedState(zoomLevel)
+    val latestPan by rememberUpdatedState(panOffset)
+    val latestOnZoomPan by rememberUpdatedState(onZoomPanChanged)
+
     // Clipped 3:2 Live View Monitor with Focus Peaking + Zebra HUD
     Box(
         modifier = Modifier
@@ -285,14 +296,16 @@ private fun RemoteLiveViewStage(
             .aspectRatio(3f / 2f)
             .background(Color.Black)
             .clipToBounds()
-            .pointerInput(manualLens, zoomLevel, panOffset) {
+            .pointerInput(Unit) {
                 detectTapGestures(
                     onTap = { tap ->
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val h = size.height.toFloat().coerceAtLeast(1f)
+                        val curZoom = latestZoom.coerceAtLeast(1f)
+                        val curPan = latestPan
                         // Inverse-map screen tap through graphicsLayer zoomLevel + panOffset back to exact sensor coordinates!
-                        val sensorX = w * 0.5f + (tap.x - w * 0.5f - panOffset.x) / zoomLevel
-                        val sensorY = h * 0.5f + (tap.y - h * 0.5f - panOffset.y) / zoomLevel
+                        val sensorX = w * 0.5f + (tap.x - w * 0.5f - curPan.x) / curZoom
+                        val sensorY = h * 0.5f + (tap.y - h * 0.5f - curPan.y) / curZoom
                         viewModel.touchFocusAtNormalized(
                             xFraction = (sensorX / w).coerceIn(0.05f, 0.95f),
                             yFraction = (sensorY / h).coerceIn(0.05f, 0.95f)
@@ -300,17 +313,19 @@ private fun RemoteLiveViewStage(
                     }
                 )
             }
-            .pointerInput(zoomLevel) {
+            .pointerInput(zoomLevel > 1.05f) {
                 if (zoomLevel > 1.05f) {
                     detectDragGestures { change, dragAmount ->
                         change.consume()
-                        val maxX = size.width * (zoomLevel - 1f) / 2f
-                        val maxY = size.height * (zoomLevel - 1f) / 2f
-                        onZoomPanChanged(
-                            zoomLevel,
+                        val curZoom = latestZoom.coerceAtLeast(1f)
+                        val curPan = latestPan
+                        val maxX = size.width * (curZoom - 1f) / 2f
+                        val maxY = size.height * (curZoom - 1f) / 2f
+                        latestOnZoomPan(
+                            curZoom,
                             Offset(
-                                (panOffset.x + dragAmount.x).coerceIn(-maxX, maxX),
-                                (panOffset.y + dragAmount.y).coerceIn(-maxY, maxY)
+                                (curPan.x + dragAmount.x).coerceIn(-maxX, maxX),
+                                (curPan.y + dragAmount.y).coerceIn(-maxY, maxY)
                             )
                         )
                     }
@@ -793,6 +808,7 @@ private fun RemoteExposureDialBar(
 private fun RemoteShotModePanel(
     cameraInfo: com.pentax.k1sync.model.CameraInfo,
     params: ShootingParams,
+    manualLens: Boolean,
     shotMode: RemoteShotMode,
     focusHud: com.pentax.k1sync.viewmodel.TouchFocusHudState,
     aebState: com.pentax.k1sync.viewmodel.AebBracketingState,
@@ -1118,6 +1134,7 @@ private fun RemoteShotModePanel(
 
 @Composable
 private fun RemoteFieldCalculatorCard(
+    params: ShootingParams,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     viewModel: MainViewModel

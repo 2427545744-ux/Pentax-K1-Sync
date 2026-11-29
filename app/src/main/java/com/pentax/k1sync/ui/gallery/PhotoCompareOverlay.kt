@@ -38,6 +38,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -175,6 +176,10 @@ private fun ComparePhotoPane(
     onDownload: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val latestScale by rememberUpdatedState(scale)
+    val latestOffset by rememberUpdatedState(offset)
+    val latestOnTransform by rememberUpdatedState(onTransform)
+
     Box(
         modifier = modifier
             .background(Color.Black)
@@ -182,23 +187,25 @@ private fun ComparePhotoPane(
             .pointerInput(photo.uniqueId) {
                 detectTapGestures(
                     onDoubleTap = {
-                        if (scale > 1.2f) onTransform(1f, Offset.Zero)
-                        else onTransform(3.0f, Offset.Zero)
+                        if (latestScale > 1.2f) latestOnTransform(1f, Offset.Zero)
+                        else latestOnTransform(3.0f, Offset.Zero)
                     }
                 )
             }
             .pointerInput(photo.uniqueId) {
                 detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(1f, 6f)
+                    val curScale = latestScale
+                    val curOffset = latestOffset
+                    val nextScale = (curScale * zoom).coerceIn(1f, 6f)
                     val nextOffset = if (nextScale > 1.02f) {
                         val maxX = size.width * (nextScale - 1f) / 2f
                         val maxY = size.height * (nextScale - 1f) / 2f
                         Offset(
-                            (offset.x + pan.x).coerceIn(-maxX, maxX),
-                            (offset.y + pan.y).coerceIn(-maxY, maxY)
+                            (curOffset.x + pan.x).coerceIn(-maxX, maxX),
+                            (curOffset.y + pan.y).coerceIn(-maxY, maxY)
                         )
                     } else Offset.Zero
-                    onTransform(nextScale, nextOffset)
+                    latestOnTransform(nextScale, nextOffset)
                 }
             },
         contentAlignment = Alignment.Center

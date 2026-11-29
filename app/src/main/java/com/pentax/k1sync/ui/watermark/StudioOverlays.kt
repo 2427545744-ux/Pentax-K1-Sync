@@ -459,8 +459,11 @@ fun WatermarkFullscreenOverlay(viewModel: MainViewModel) {
                                     detectTapGestures(
                                         onPress = {
                                             holdCompareOriginal = true
-                                            tryAwaitRelease()
-                                            holdCompareOriginal = false
+                                            try {
+                                                tryAwaitRelease()
+                                            } finally {
+                                                holdCompareOriginal = false
+                                            }
                                         }
                                     )
                                 }

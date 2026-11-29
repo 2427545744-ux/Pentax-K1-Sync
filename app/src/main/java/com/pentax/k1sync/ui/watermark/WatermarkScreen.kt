@@ -252,8 +252,11 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                                 if (state.sourceBitmap != null) holdingCompareOriginal = true
                             },
                             onPress = {
-                                tryAwaitRelease()
-                                holdingCompareOriginal = false
+                                try {
+                                    tryAwaitRelease()
+                                } finally {
+                                    holdingCompareOriginal = false
+                                }
                             }
                         )
                     }
@@ -1025,9 +1028,9 @@ private fun DarkroomLutWorkbenchTab(
                         Text("${spk.rawTempKelvin.toInt()} K", color = PentaxGreen, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
                     Slider(
-                        value = spk.rawTempKelvin,
+                        value = spk.rawTempKelvin.coerceIn(2200f, 12000f),
                         onValueChange = { viewModel.updateRawWhiteBalance(it, spk.rawTint) },
-                        valueRange = 2400f..10000f,
+                        valueRange = 2200f..12000f,
                         colors = SliderDefaults.colors(thumbColor = WarmAmber, activeTrackColor = WarmAmber, inactiveTrackColor = ObsidianBg)
                     )
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -1035,9 +1038,9 @@ private fun DarkroomLutWorkbenchTab(
                         Text("${"%+.0f".format(spk.rawTint)}", color = PentaxGreen, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
                     Slider(
-                        value = spk.rawTint,
+                        value = spk.rawTint.coerceIn(-100f, 100f),
                         onValueChange = { viewModel.updateRawWhiteBalance(spk.rawTempKelvin, it) },
-                        valueRange = -60f..60f,
+                        valueRange = -100f..100f,
                         colors = SliderDefaults.colors(thumbColor = WarmAmber, activeTrackColor = WarmAmber, inactiveTrackColor = ObsidianBg)
                     )
                 }
@@ -1243,7 +1246,7 @@ private fun DarkroomAdvancedSection(
                     }
                 }
                 if (spk.diffusionFamily != DiffusionFilterFamily.OFF) {
-                    DarkroomSliderCard("柔光滤镜强度 (${spk.diffusionFamily.label})", "${"%.2f".format(spk.diffusionStrength)}", spk.diffusionStrength, 0f..2.0f) { v ->
+                    DarkroomSliderCard("柔光滤镜强度 (${spk.diffusionFamily.label})", "${"%.2f".format(spk.diffusionStrength)}", spk.diffusionStrength, 0f..2.0f, defaultValue = 0.65f) { v ->
                         viewModel.updateSpektraParams { it.copy(diffusionStrength = v) }
                     }
                 }

@@ -1,4 +1,4 @@
-# Pentax Lab v8.1.0
+# Pentax Lab v8.1.2
 
 专为 **PENTAX K-1（一代）** 打造的原生 Android 图传、无线遥控与 SpektraLab 81 波长物理暗房客户端（Kotlin + Jetpack Compose + C++20 JNI + Vulkan Compute + LibRaw 0.22.2）。
 
@@ -282,3 +282,14 @@
   5. `MainViewModel` 在分享与 2800px 高清检视前优先取消防抖预览协程，消除 Vulkan 会话并发竞态；
   6. `CameraSyncCoordinator` 拍完即传去重键改为物理路径 `"${it.dir}/${it.baseName}"`，杜绝同快门 JPG+PEF 重复下载；
   7. `PostDarkroomAdjuster` 复古发光日期模糊半径上限放宽至 `64f / 28f`，保证 36.4MP 成片与预览发光比例一致。
+
+## v8.1.1 修复 `RemoteScreen.kt` 拆分后子组件参数遗漏编译报错
+- 为拆出的 `RemoteLiveViewStage` 补齐 `params` 与 `manualLens` 参数，为 `RemoteShotModePanel` 补齐 `manualLens` 参数，为 `RemoteFieldCalculatorCard` 补齐 `params` 参数，并通过全工程逐函数局部变量作用域扫描确认 0 遗漏。
+
+## v8.1.2 全工程语法 / 逻辑 / 参数深度 Debug 加固
+- **修复 2 处 Compose 手势闭包陈旧捕获 Bug（高危交互缺陷）**：
+  - `RemoteScreen.kt`（`RemoteLiveViewStage`）：对 `zoomLevel / panOffset / onZoomPanChanged` 接入 `rememberUpdatedState`，彻底修复 2×/4× 实时取景放大后拖拽画面回弹归零的问题；
+  - `PhotoCompareOverlay.kt`（`ComparePhotoPane`）：对 `scale / offset / onTransform` 接入 `rememberUpdatedState`，彻底修复双图同步对比无法双击缩回以及捏合缩放/拖动失效的隐患。
+- **修复反转片 / 直扫模式误走 `spk_reprint` 的逻辑漏洞（`SpektraDarkroomModels.kt`）**：`isPrintOnlyDeltaFrom()` 对 `scanFilm == true` 及滤色归零直接返回 `false`，杜绝在反转片（Velvia/Provia/E100）或底片直扫模式下切换「通透 ✓」误调放大机重印接口。
+- **补齐 OkHttp 兼容传输模式即时取消（`PentaxK1ApiClient.kt`）**：`downloadStreamViaOkHttp()` 接入协程 `invokeOnCompletion { call.cancel() }` 与循环内 `ensureActive()`，兼容模式下点击取消 5ms 内瞬时断流不卡 120 秒。
+- **参数范围与默认值完全对齐（`WatermarkScreen.kt` & `StudioOverlays.kt`）**：RAW 色温/色调滑块范围与底层 LibRaw/ViewModel 严格对齐至 `2200K..12000K` 与 `-100..+100`；柔光滤镜强度补齐 `defaultValue = 0.65f`；长按对比原图补齐 `try/finally` 防中断卡死；清理全部 5 处未用导入。

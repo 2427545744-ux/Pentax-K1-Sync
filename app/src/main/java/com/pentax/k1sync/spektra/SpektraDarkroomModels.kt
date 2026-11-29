@@ -284,9 +284,12 @@ data class SpektraDarkroomParams(
     }
 
     fun isPrintOnlyDeltaFrom(other: SpektraDarkroomParams): Boolean {
+        if (scanFilm || other.scanFilm) return false
         return filmStockId == other.filmStockId &&
             printStockId == other.printStockId &&
-            scanFilm == other.scanFilm &&
+            cFilterNeutral == other.cFilterNeutral &&
+            mFilterNeutral == other.mFilterNeutral &&
+            yFilterNeutral == other.yFilterNeutral &&
             filmFormat == other.filmFormat &&
             exposureCompEv == other.exposureCompEv &&
             autoExposure == other.autoExposure &&

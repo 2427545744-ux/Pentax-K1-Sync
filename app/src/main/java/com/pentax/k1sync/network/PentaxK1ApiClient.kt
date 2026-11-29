@@ -397,7 +397,7 @@ class PentaxK1ApiClient(
         }
     }
 
-    private fun downloadStreamViaOkHttp(
+    private suspend fun downloadStreamViaOkHttp(
         path: String,
         isFull: Boolean,
         output: OutputStream,
@@ -410,7 +410,14 @@ class PentaxK1ApiClient(
             .header("Accept-Encoding", "identity")
             .get()
             .build()
-        buildClient(timeout).newCall(req).execute().use { resp ->
+        val call = buildClient(timeout).newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                try { call.cancel() } catch (_: Exception) {}
+            }
+        }
+        try {
+        call.execute().use { resp ->
             if (!resp.isSuccessful) {
                 ApiDebugLogger.record("GET", path, resp.code, System.currentTimeMillis() - t0, "okhttp-stream HTTP ${resp.code}")
                 error("下载失败: HTTP ${resp.code}")
@@ -423,6 +430,7 @@ class PentaxK1ApiClient(
             var lastProgressMs = 0L
             var count: Int
             while (input.read(buf).also { count = it } != -1) {
+                currentCoroutineContext().ensureActive()
                 output.write(buf, 0, count)
                 readTotal += count
                 if (onProgress != null) {
@@ -441,6 +449,9 @@ class PentaxK1ApiClient(
             val mbps = (readTotal / (1024.0 * 1024.0)) / (elapsed / 1000.0)
             ApiDebugLogger.record("GET", path, resp.code, elapsed, "okHttpStream ${readTotal}B (${"%.2f".format(mbps)} MB/s)")
             return readTotal
+        }
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 

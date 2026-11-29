@@ -7,7 +7,6 @@ import com.pentax.k1sync.image.ImageCropStraighten
 import com.pentax.k1sync.image.LutPreset
 import com.pentax.k1sync.image.PostDarkroomAdjuster
 import com.pentax.k1sync.image.PostToneConfig
-import com.pentax.k1sync.spektra.SpektraDarkroomParams
 import com.pentax.k1sync.spektra.SpektraNativeBridge
 import com.pentax.k1sync.watermark.PentaxWatermarkRenderer
 import com.pentax.k1sync.watermark.WatermarkConfig
