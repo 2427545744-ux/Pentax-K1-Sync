@@ -108,10 +108,16 @@ object MediaStoreSaver {
                 }
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: error("无法创建 RAW 文件")
-                resolver.openOutputStream(uri)?.use { it.write(bytes) }
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+                try {
+                    val out = resolver.openOutputStream(uri) ?: error("无法打开 RAW 输出流")
+                    out.use { it.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (t: Throwable) {
+                    try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                    throw t
+                }
                 "Download/PentaxK1_RAW/$fileName"
             } else {
                 val values = ContentValues().apply {
@@ -122,10 +128,16 @@ object MediaStoreSaver {
                 }
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                     ?: error("无法写入系统相册")
-                resolver.openOutputStream(uri)?.use { it.write(bytes) }
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+                try {
+                    val out = resolver.openOutputStream(uri) ?: error("无法打开相册输出流")
+                    out.use { it.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (t: Throwable) {
+                    try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                    throw t
+                }
                 "Pictures/$subFolder/$fileName"
             }
         } else {
@@ -224,7 +236,7 @@ object MediaStoreSaver {
                 ei.setAttribute(ExifInterface.TAG_MAKE, "RICOH IMAGING COMPANY, LTD.")
             }
             ei.setAttribute(ExifInterface.TAG_MODEL, model)
-            ei.setAttribute(ExifInterface.TAG_SOFTWARE, "Pentax Lab v7.9.1")
+            ei.setAttribute(ExifInterface.TAG_SOFTWARE, "Pentax Lab v7.9.3")
             ei.setAttribute(ExifInterface.TAG_COLOR_SPACE, "1")
             if (artist.isNotBlank()) {
                 ei.setAttribute(ExifInterface.TAG_ARTIST, artist.trim())

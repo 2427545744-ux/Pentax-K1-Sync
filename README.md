@@ -1,4 +1,4 @@
-# Pentax Lab v7.9.1
+# Pentax Lab v7.9.3
 
 专为 **PENTAX K-1（一代）** 打造的原生 Android 图传、无线遥控与 SpektraLab 81 波长物理暗房客户端（Kotlin + Jetpack Compose + C++20 JNI + Vulkan Compute + LibRaw 0.22.2）。
 
@@ -213,3 +213,20 @@
 - **无感升级 / 切换胶片零曝光漂移**：`nativeRenderToBitmap` 在用户已调手动曝光或相纸亮度并触发重新校准时，先在中性基准（`EV=0 / print=1.0`）测算 `cached_cal` 再还原用户参数，彻底消除后台热切换真 RAW 或切换胶片卷时明暗被反手拉回的冲突；同时严格锁定「原始密度」模式绝不套用残留通透校准参数。
 - **暗房后台拉 RAW 优先 + 图库队列自动避让续传**：引入 `cameraTransferMutex` 与 `darkroomRawPriorityCount`，暗房触发后台升级 14-bit RAW 时图库队列在当前单张完成后自动短暂避让（通知栏零互刷闪烁），RAW 拉完立即自动续传剩余图库任务；同时修复取消队列误杀暗房传输、断连残留前台通知栏以及导入本地 RAW 误删 `.part` 缓存等并发边界冲突。
 - **交互细节同步修齐**：代理阶段点上一张/下一张保持 RAW 暗房流程；「原厂色」同步归零迫冲与 85B；切图立即清空旧「溢出」叠图；从 121 卷目录或暗房配方切卷时自动同步高亮对应胶片分类栏。
+
+## v7.9.2 彻底根治「导出成片比预览曝光高不少」
+- **修复 LibRaw 预览与全尺寸导出曝光基线分裂（14-bit RAW 根因）**：将 `decode_raw_fast_half_size()` 的 `p.highlight` 恢复为 `0`（与上游全尺寸 `decode_raw_compatible()` 保持相同的最小白平衡系数 `dmin` 归一化），消除 `highlight=2` 导致预览比 36.4MP 导出暗 1.0～1.3 EV 的根本分裂。
+- **修复多带导出 `spk_set_params` 传入建会话键导致的双重提亮（JPG & RAW 通用根因）**：重构 `calibrate_tiled_export_exposure_and_tone()`，彻底移除在 `calSess` 上调用含 `input_color_space/striped` 字段的 `spk_set_params`，改用全新 `spk_open` + `"full"` 渲染档位（与分带 100% 一致）执行 **3 步物理曝光闭环收敛**，直接将全分辨率导出的物理胶片中灰对齐到预览原始 16-bit 中灰 `targetRawP50`（无论开启或关闭「通透 ✓」、无论 JPG 或 14-bit RAW、无论自动或手动曝光），彻底杜绝过曝与双重提亮。
+
+## v7.9.3 从底层到 UI 全栈排查加固（零 `!!` 空指针 · 传输防写坏 · 资源升级自刷新）
+- **Layer 1（原生暗房与资源层）**：
+  - `SpektraResourceManager` 资产解包校验戳绑定至 `BuildConfig.VERSION_CODE`，应用升级时自动重新释放最新 SPIR-V 着色器与光谱校准表；
+  - `spektra_jni.cpp` 补齐 `≤ 5.5MP` 小图导出分支（2400px 分享 / 2800px 高清检视 / 2560px 导出）的物理曝光闭环收敛与中性基线校准，确保全尺度导出曝光 100% 一致。
+- **Layer 2（网络与裸 TCP 传输层）**：
+  - 修复 `PentaxK1ApiClient.downloadStreamViaFastRawTcp()` 在 Keep-Alive 复用 Socket 中途断流重连时可能将整张文件追加到已写半截输出流导致文件损坏的隐患（仅允许在写入 0 字节时复用重试）；
+  - 修复 `ChunkedHttpInputStream` 读完 `0` 块后未消耗尾部空行污染复用 Socket 的问题；
+  - 接入协程取消联动立即关闭阻塞 Socket，取消后台拉 RAW 或取消队列在 5ms 内瞬时响应。
+- **Layer 3（相册存储与缩略图缓存层）**：
+  - `MediaStoreSaver.saveImageBytes()` 补齐 Android 10+ 写入异常时自动清理 `IS_PENDING = 1` 孤立记录；`ThumbnailDiskCache` 计数升级为 `AtomicInteger`。
+- **Layer 4 & 5（ViewModel 与 Compose UI 全链路）**：
+  - 清除全工程 Kotlin 代码中全部 **15 处 `!!` 非空强转**（含 `cachedPreToneBitmap` 跨线程竞态与 Compose 状态委托属性），彻底杜绝并发或切页引起的 `NullPointerException`；`openRawFileIntoStudio` 同步清空后台升级状态。

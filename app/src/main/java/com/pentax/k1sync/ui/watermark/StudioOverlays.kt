@@ -374,7 +374,8 @@ internal fun InteractiveCropStage(
 @Composable
 fun WatermarkFullscreenOverlay(viewModel: MainViewModel) {
     val state by viewModel.watermarkState.collectAsState()
-    if (!state.fullscreenPreview || state.previewBitmap == null) return
+    val previewBmp = state.previewBitmap
+    if (!state.fullscreenPreview || previewBmp == null) return
 
     BackHandler { viewModel.setWatermarkFullscreen(false) }
 
@@ -384,7 +385,7 @@ fun WatermarkFullscreenOverlay(viewModel: MainViewModel) {
     var splitWiperMode by remember(state.fullscreenPreview) { mutableStateOf(false) }
     var splitFraction by remember(state.fullscreenPreview) { mutableFloatStateOf(0.5f) }
 
-    val gradedBitmap = state.fullscreenHighResBitmap ?: state.previewBitmap!!
+    val gradedBitmap = state.fullscreenHighResBitmap ?: previewBmp
     val originalBitmap = state.sourceBitmap
     val wiperBeforeBmp = state.croppedOriginalBitmap ?: originalBitmap
     val wiperAfterBmp = state.gradedNoWatermarkBitmap ?: gradedBitmap

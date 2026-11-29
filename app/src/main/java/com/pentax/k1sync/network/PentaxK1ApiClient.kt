@@ -11,6 +11,9 @@ import com.pentax.k1sync.model.StorageSlot
 import com.pentax.k1sync.model.StorageStatus
 import com.pentax.k1sync.util.ApiDebugLogger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -246,7 +249,7 @@ class PentaxK1ApiClient(
                 executeLogged("PUT", "/v1/params/camera (wbMode=$value)", 8, 5, fallbackReq) { _, _ -> Unit }
                 return@runCatching
             }
-            throw primary.exceptionOrNull()!!
+            throw (primary.exceptionOrNull() ?: IllegalStateException("相机命令执行失败"))
         }
     }
 
@@ -374,7 +377,7 @@ class PentaxK1ApiClient(
         }
     }
 
-    private fun downloadPathToStreamInternal(
+    private suspend fun downloadPathToStreamInternal(
         path: String,
         isFull: Boolean,
         output: OutputStream,
@@ -447,7 +450,7 @@ class PentaxK1ApiClient(
      * - Persistent HTTP/1.1 Keep-Alive socket reuse across consecutive batch photos with transparent fallback.
      * - Streams directly into `output` via a 64 KB buffer (zero 45MB Java heap arrays, zero GC freezes).
      */
-    private fun downloadStreamViaFastRawTcp(
+    private suspend fun downloadStreamViaFastRawTcp(
         path: String,
         isFull: Boolean,
         output: OutputStream,
@@ -463,6 +466,7 @@ class PentaxK1ApiClient(
             var rawIn: BufferedInputStream? = null
             var wasReused = false
             var keepAliveOk = false
+            var bytesWrittenInAttempt = 0L
             try {
                 synchronized(transferSockLock) {
                     val existing = reusableTransferSocket
@@ -475,7 +479,9 @@ class PentaxK1ApiClient(
                         wasReused = true
                     }
                 }
-                if (socket == null) {
+                val activeSock: Socket
+                val activeIn: BufferedInputStream
+                if (socket == null || rawIn == null) {
                     val fresh = wifiBinder.getSocketFactory().createSocket()
                     try { fresh.receiveBufferSize = 64 * 1024 } catch (_: Exception) {}
                     try { fresh.tcpNoDelay = true } catch (_: Exception) {}
@@ -483,12 +489,19 @@ class PentaxK1ApiClient(
                     fresh.connect(InetSocketAddress(host, port), 5_000)
                     socket = fresh
                     rawIn = BufferedInputStream(fresh.getInputStream(), 64 * 1024)
+                    activeSock = fresh
+                    activeIn = rawIn
                 } else {
-                    socket!!.soTimeout = if (isFull) 45_000 else 20_000
+                    activeSock = socket
+                    activeIn = rawIn
+                    activeSock.soTimeout = if (isFull) 45_000 else 20_000
                 }
 
-                val activeSock = socket!!
-                val activeIn = rawIn!!
+                val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) {
+                        try { activeSock.close() } catch (_: Exception) {}
+                    }
+                }
 
                 val reqStr = buildString {
                     append("GET ").append(path).append(" HTTP/1.1\r\n")
@@ -534,16 +547,18 @@ class PentaxK1ApiClient(
                 val buf = ByteArray(64 * 1024)
                 var readTotal = 0L
                 var lastProgressMs = 0L
-
+                try {
                 if (!isChunked && contentLength > 0L) {
                     var remaining = contentLength
                     while (remaining > 0L) {
+                        currentCoroutineContext().ensureActive()
                         val toRead = minOf(buf.size.toLong(), remaining).toInt()
                         val n = activeIn.read(buf, 0, toRead)
                         if (n <= 0) break
                         output.write(buf, 0, n)
                         remaining -= n
                         readTotal += n
+                        bytesWrittenInAttempt = readTotal
                         if (onProgress != null) {
                             val now = System.currentTimeMillis()
                             if (now - lastProgressMs >= 150L || remaining == 0L) {
@@ -560,8 +575,10 @@ class PentaxK1ApiClient(
                     val bodyIn: InputStream = if (isChunked) ChunkedHttpInputStream(activeIn) else activeIn
                     var count: Int
                     while (bodyIn.read(buf).also { count = it } != -1) {
+                        currentCoroutineContext().ensureActive()
                         output.write(buf, 0, count)
                         readTotal += count
+                        bytesWrittenInAttempt = readTotal
                         if (onProgress != null) {
                             val now = System.currentTimeMillis()
                             if (now - lastProgressMs >= 150L) {
@@ -592,9 +609,17 @@ class PentaxK1ApiClient(
                     try { activeSock.close() } catch (_: Exception) {}
                 }
                 return readTotal
+                } finally {
+                    cancelHandle?.dispose()
+                }
+            } catch (ce: CancellationException) {
+                try { socket?.close() } catch (_: Exception) {}
+                throw ce
             } catch (e: Exception) {
                 try { socket?.close() } catch (_: Exception) {}
-                if (wasReused && sockAttempt == 0) {
+                // CRITICAL: Only retry a stale keep-alive socket if ZERO bytes were written into `output`,
+                // preventing partial+full stream concatenation corruption!
+                if (wasReused && sockAttempt == 0 && bytesWrittenInAttempt == 0L) {
                     continue
                 }
                 throw e
@@ -624,7 +649,7 @@ class PentaxK1ApiClient(
                     }
                     // If K-1 rejected `pos` (e.g. LV AF mode not set to Select), fall through to center AF
                     val msg = firstTry.exceptionOrNull()?.message.orEmpty()
-                    if (msg.contains("focused=false")) throw firstTry.exceptionOrNull()!!
+                    if (msg.contains("focused=false")) throw (firstTry.exceptionOrNull() ?: IllegalStateException(msg))
                 }
 
                 // Fallback: trigger AF at camera's active focus point
@@ -680,7 +705,7 @@ class PentaxK1ApiClient(
                 return@runCatching
             }
 
-            throw primary.exceptionOrNull()!!
+            throw (primary.exceptionOrNull() ?: IllegalStateException("相机命令执行失败"))
         }
     }
 
@@ -1048,6 +1073,17 @@ class PentaxK1ApiClient(
             }
             val size = line.toIntOrNull(16) ?: throw EOFException("Invalid chunk size: $line")
             if (size <= 0) {
+                // Drain optional HTTP trailer lines and terminating CRLF so keep-alive socket stays clean!
+                while (true) {
+                    val tsb = StringBuilder(8)
+                    var tb = raw.read()
+                    if (tb == -1) break
+                    while (tb != -1 && tb != '\n'.code) {
+                        if (tb != '\r'.code) tsb.append(tb.toChar())
+                        tb = raw.read()
+                    }
+                    if (tsb.isEmpty()) break
+                }
                 eof = true
                 return false
             }

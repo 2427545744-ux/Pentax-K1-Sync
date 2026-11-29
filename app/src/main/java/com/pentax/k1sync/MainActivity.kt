@@ -186,8 +186,9 @@ fun K1SyncRootScreen(viewModel: MainViewModel = viewModel()) {
     }
 
     LaunchedEffect(toastMsg) {
-        if (!toastMsg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(toastMsg!!)
+        val msg = toastMsg
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
             viewModel.consumeToast()
         }
     }

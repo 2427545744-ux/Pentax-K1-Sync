@@ -227,9 +227,10 @@ fun WatermarkScreen(viewModel: MainViewModel) {
 
         // 2. Preview Stage: Interactive 60fps Draggable/Zoomable Crop Stage in CROP tab,
         //    or Tap-to-Zoom-8x / Long-Press-Before-After Preview in all other tabs!
-        if (activePanel == StudioPanelTab.CROP && (state.unCroppedGradedBitmap != null || state.sourceBitmap != null)) {
+        val cropStageBitmap = state.unCroppedGradedBitmap ?: state.sourceBitmap
+        if (activePanel == StudioPanelTab.CROP && cropStageBitmap != null) {
             InteractiveCropStage(
-                bitmap = state.unCroppedGradedBitmap ?: state.sourceBitmap!!,
+                bitmap = cropStageBitmap,
                 cropConfig = cropCfg,
                 onPanZoomChanged = { z, px, py -> viewModel.updateCropPanZoom(z, px, py) },
                 modifier = Modifier
@@ -375,9 +376,10 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                             )
                         }
                     }
-                    if (showStudioHistogram && studioHistogram != null) {
+                    val histData = studioHistogram
+                    if (showStudioHistogram && histData != null) {
                         RgbHistogramView(
-                            histogram = studioHistogram!!,
+                            histogram = histData,
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
                                 .width(126.dp)

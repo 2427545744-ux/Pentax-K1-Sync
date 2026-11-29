@@ -37,8 +37,8 @@ object SpektraNativeBridge {
     ): Long
     external fun nativeOpenBitmap(bitmap: Bitmap, paramsJson: String): Long
     /**
-     * Returns [calGain, calGamma, calValid (1f/0f), previewOutP50, previewOutP98, hasPreviewStats (1f/0f)]
-     * from the active live preview session so full-res export matches preview 100% WYSIWYG!
+     * Returns [calGain, calGamma, calValid, previewOutP50, previewOutP98, hasPreviewStats, previewRawP50, previewRawP98]
+     * from the active live preview session so full-res export locks BOTH physical film EV AND display tone 100% WYSIWYG!
      */
     external fun nativeGetSessionDisplayCal(handle: Long): FloatArray?
 
@@ -49,7 +49,8 @@ object SpektraNativeBridge {
         lockedGain: Float,
         lockedGamma: Float,
         targetPreviewP50: Float,
-        targetPreviewP98: Float
+        targetPreviewP98: Float,
+        targetRawP50: Float
     ): Bitmap?
     external fun nativeRenderRawFullTiled(
         filePath: String,
@@ -63,7 +64,8 @@ object SpektraNativeBridge {
         lockedGain: Float,
         lockedGamma: Float,
         targetPreviewP50: Float,
-        targetPreviewP98: Float
+        targetPreviewP98: Float,
+        targetRawP50: Float
     ): Bitmap?
     external fun nativeSetParams(handle: Long, paramsJson: String): String
     external fun nativeSolve(handle: Long, target: String): String

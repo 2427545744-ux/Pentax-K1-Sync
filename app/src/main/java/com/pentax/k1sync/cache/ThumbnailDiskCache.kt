@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 
 class ThumbnailDiskCache(context: Context) {
 
@@ -34,7 +35,7 @@ class ThumbnailDiskCache(context: Context) {
         bmp
     }
 
-    private var writeCountSinceTrim = 0
+    private val writeCountSinceTrim = AtomicInteger(0)
 
     suspend fun put(key: String, bytes: ByteArray): Bitmap? = withContext(Dispatchers.IO) {
         val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
@@ -42,8 +43,8 @@ class ThumbnailDiskCache(context: Context) {
         memoryCache.put(key, bmp)
         try {
             File(cacheDir, "${hashKey(key)}.jpg").writeBytes(bytes)
-            if (++writeCountSinceTrim >= 30) {
-                writeCountSinceTrim = 0
+            if (writeCountSinceTrim.incrementAndGet() >= 30) {
+                writeCountSinceTrim.set(0)
                 trimDiskCacheIfNeeded()
             }
         } catch (_: Exception) {

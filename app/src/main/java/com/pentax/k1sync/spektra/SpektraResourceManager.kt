@@ -1,6 +1,7 @@
 package com.pentax.k1sync.spektra
 
 import android.content.Context
+import com.pentax.k1sync.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -9,7 +10,7 @@ import java.io.FileOutputStream
 object SpektraResourceManager {
 
     private const val ASSET_ROOT = "spektra_engine"
-    private const val STAMP_VALUE = "spektra_v6_0_2"
+    private val STAMP_VALUE: String = "spektra_vc_${BuildConfig.VERSION_CODE}"
 
     suspend fun ensureExtracted(
         context: Context,

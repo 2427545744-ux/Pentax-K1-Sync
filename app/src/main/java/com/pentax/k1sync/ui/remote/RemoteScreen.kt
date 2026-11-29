@@ -234,9 +234,10 @@ fun RemoteScreen(viewModel: MainViewModel) {
                 },
             contentAlignment = Alignment.Center
         ) {
-            if (liveFrame != null) {
+            val frameBmp = liveFrame
+            if (frameBmp != null) {
                 Image(
-                    bitmap = liveFrame!!.asImageBitmap(),
+                    bitmap = frameBmp.asImageBitmap(),
                     contentDescription = "Live View",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
@@ -560,14 +561,15 @@ fun RemoteScreen(viewModel: MainViewModel) {
                 ) {
                     CircularProgressIndicator(color = WarmAmber, strokeWidth = 1.8.dp, modifier = Modifier.size(12.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(liveReconnecting!!, color = WarmAmber, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    Text(liveReconnecting.orEmpty(), color = WarmAmber, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
 
             // Floating Real-Time RGB Histogram HUD (bottom-right of Live View)
-            if (showLiveHistogram && liveHistogram != null) {
+            val histData = liveHistogram
+            if (showLiveHistogram && histData != null) {
                 RgbHistogramView(
-                    histogram = liveHistogram!!,
+                    histogram = histData,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(8.dp)

@@ -3265,7 +3265,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _watermarkState.update { it.copy(isLoadingFullscreenHd = true) }
             try {
                 val hdState = st.copy(config = st.config.copy(highQualityExport = false))
-                val snap = if (st.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM && st.spektraParams.displayToneCalibrate && spektraSessionHandle != 0L && SpektraNativeBridge.isNativeLibraryLoaded) withContext(Dispatchers.IO) { SpektraNativeBridge.nativeGetSessionDisplayCal(spektraSessionHandle) } else null
+                val snap = if (st.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM && spektraSessionHandle != 0L && SpektraNativeBridge.isNativeLibraryLoaded) withContext(Dispatchers.IO) { SpektraNativeBridge.nativeGetSessionDisplayCal(spektraSessionHandle) } else null
                 val bmp = renderFullPipeline(hdState, isExport = true, exportMaxEdgeOverride = 2800, lockedCalSnap = snap)?.first
                 _watermarkState.update {
                     it.copy(fullscreenHighResBitmap = bmp ?: it.fullscreenHighResBitmap)
@@ -3495,6 +3495,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 sourceCameraPhoto = sourceCamPhoto,
                 sourceRawPath = rawFile.absolutePath,
                 isRawSource = true,
+                pendingRawPhoto = null,
+                backgroundRawProgress = null,
+                backgroundRawSpeedText = "",
                 unCroppedGradedBitmap = fallbackBmp ?: state.sourceBitmap,
                 croppedOriginalBitmap = null,
                 gradedNoWatermarkBitmap = null,
@@ -3545,10 +3548,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!ensureSpektraEngineReady()) return@withContext null
             val p = state.spektraParams
             val paramsJson = p.toEngineJson()
-            val lGain = if (lockedCalSnap != null && lockedCalSnap.size >= 3 && lockedCalSnap[2] > 0.5f) lockedCalSnap[0] else 0f
-            val lGamma = if (lockedCalSnap != null && lockedCalSnap.size >= 3 && lockedCalSnap[2] > 0.5f) lockedCalSnap[1] else 0f
-            val tPrevP50 = if (lockedCalSnap != null && lockedCalSnap.size >= 6 && lockedCalSnap[5] > 0.5f) lockedCalSnap[3] else 0f
-            val tPrevP98 = if (lockedCalSnap != null && lockedCalSnap.size >= 6 && lockedCalSnap[5] > 0.5f) lockedCalSnap[4] else 0f
+            val lGain = if (p.displayToneCalibrate && lockedCalSnap != null && lockedCalSnap.size >= 3 && lockedCalSnap[2] > 0.5f) lockedCalSnap[0] else 0f
+            val lGamma = if (p.displayToneCalibrate && lockedCalSnap != null && lockedCalSnap.size >= 3 && lockedCalSnap[2] > 0.5f) lockedCalSnap[1] else 0f
+            val tPrevP50 = if (p.displayToneCalibrate && lockedCalSnap != null && lockedCalSnap.size >= 6 && lockedCalSnap[5] > 0.5f) lockedCalSnap[3] else 0f
+            val tPrevP98 = if (p.displayToneCalibrate && lockedCalSnap != null && lockedCalSnap.size >= 6 && lockedCalSnap[5] > 0.5f) lockedCalSnap[4] else 0f
+            val tRawP50 = if (lockedCalSnap != null && lockedCalSnap.size >= 8 && lockedCalSnap[5] > 0.5f) lockedCalSnap[6] else 0f
 
             if (state.isRawSource && !state.sourceRawPath.isNullOrBlank()) {
                 val maxEdgePx = exportMaxEdgeOverride ?: 0
@@ -3571,7 +3575,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lockedGain = lGain,
                     lockedGamma = lGamma,
                     targetPreviewP50 = tPrevP50,
-                    targetPreviewP98 = tPrevP98
+                    targetPreviewP98 = tPrevP98,
+                    targetRawP50 = tRawP50
                 )
                 _watermarkState.update {
                     it.copy(spektraStatusText = "${it.spektraDeviceName.ifBlank { "Vulkan GPU" }} · 14-bit RAW 高速预览")
@@ -3595,7 +3600,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(spektraStatusText = "81 波长全分辨率分带渲染中 (${targetBmp.width}×${targetBmp.height})...")
                 }
                 val outBmp = try {
-                    SpektraNativeBridge.nativeRenderBitmapFullTiled(targetBmp, paramsJson, p.displayToneCalibrate, lGain, lGamma, tPrevP50, tPrevP98)
+                    SpektraNativeBridge.nativeRenderBitmapFullTiled(targetBmp, paramsJson, p.displayToneCalibrate, lGain, lGamma, tPrevP50, tPrevP98, tRawP50)
                 } finally {
                     if (targetBmp !== baseBmp) targetBmp.recycle()
                     _watermarkState.update {
@@ -3739,13 +3744,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (src == null && !state.isRawSource) return null
 
         val preToneKey = if (!isExport && overrideSourceBitmap == null) buildPreToneCacheKey(state) else ""
+        val existingPreTone = cachedPreToneBitmap
         val cachedHit = if (
             !isExport &&
             overrideSourceBitmap == null &&
             preToneKey == cachedPreToneKey &&
-            cachedPreToneBitmap != null &&
-            !cachedPreToneBitmap!!.isRecycled
-        ) cachedPreToneBitmap else null
+            existingPreTone != null &&
+            !existingPreTone.isRecycled
+        ) existingPreTone else null
 
         val cropped: Bitmap
         val unCroppedCopyForUi: Bitmap?
@@ -3781,9 +3787,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if (!isExport && overrideSourceBitmap == null) {
                 // Store reusable cropped base so PS Color Grading / Watermark edits render in ~20ms!
+                val safeCached = if (newlyCropped === src) newlyCropped.copy(Bitmap.Config.ARGB_8888, false) else newlyCropped
                 cachedPreToneKey = preToneKey
-                cachedPreToneBitmap = if (newlyCropped === src) newlyCropped.copy(Bitmap.Config.ARGB_8888, false) else newlyCropped
-                cropped = cachedPreToneBitmap!!
+                cachedPreToneBitmap = safeCached
+                cropped = safeCached
                 isCachedBase = true
             } else {
                 cropped = newlyCropped
@@ -3960,7 +3967,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                         val working = if (maxEdge != null) scaleBitmapToMaxEdge(bmp, maxEdge) else bmp
                         val graded: Bitmap = if (useSpektra) {
-                            SpektraNativeBridge.nativeRenderBitmapFullTiled(working, spektraJson, state.spektraParams.displayToneCalibrate, 0f, 0f, 0f, 0f) ?: working
+                            SpektraNativeBridge.nativeRenderBitmapFullTiled(working, spektraJson, state.spektraParams.displayToneCalibrate, 0f, 0f, 0f, 0f, 0f) ?: working
                         } else {
                             CubeLutEngine.applyLut(working, lutPreset, lutIntensity)
                         }
@@ -4033,7 +4040,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val working = if (maxEdge != null) scaleBitmapToMaxEdge(bmp, maxEdge) else bmp
                     val graded: Bitmap = if (useSpektra) {
                         // Uses overlapped-band full-resolution tiled renderer: zero black-half bug & full resolution!
-                        SpektraNativeBridge.nativeRenderBitmapFullTiled(working, spektraJson, state.spektraParams.displayToneCalibrate, 0f, 0f, 0f, 0f) ?: working
+                        SpektraNativeBridge.nativeRenderBitmapFullTiled(working, spektraJson, state.spektraParams.displayToneCalibrate, 0f, 0f, 0f, 0f, 0f) ?: working
                     } else {
                         CubeLutEngine.applyLut(working, lutPreset, lutIntensity)
                     }
@@ -4108,7 +4115,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Capture preview's exact DisplayToneCal & rendered percentiles BEFORE releasing Vulkan preview session!
                 val previewCalSnap: FloatArray? = if (
                     activeState.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM &&
-                    activeState.spektraParams.displayToneCalibrate &&
                     spektraSessionHandle != 0L &&
                     SpektraNativeBridge.isNativeLibraryLoaded
                 ) {
@@ -4207,7 +4213,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _watermarkState.update { it.copy(isSharing = true) }
             var finalBitmap: Bitmap? = null
             try {
-                val snap = if (state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM && state.spektraParams.displayToneCalibrate && spektraSessionHandle != 0L && SpektraNativeBridge.isNativeLibraryLoaded) withContext(Dispatchers.IO) { SpektraNativeBridge.nativeGetSessionDisplayCal(spektraSessionHandle) } else null
+                val snap = if (state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM && spektraSessionHandle != 0L && SpektraNativeBridge.isNativeLibraryLoaded) withContext(Dispatchers.IO) { SpektraNativeBridge.nativeGetSessionDisplayCal(spektraSessionHandle) } else null
                 val pair = renderFullPipeline(state, isExport = true, exportMaxEdgeOverride = 2400, lockedCalSnap = snap)
                 val shareBmp = pair?.first
                 finalBitmap = shareBmp

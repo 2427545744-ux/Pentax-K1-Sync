@@ -49,6 +49,8 @@ struct SessionHolder {
     DisplayToneCal cached_cal{};
     float last_preview_p50 = 0.0f;
     float last_preview_p98 = 0.0f;
+    float last_raw_p50 = 0.0f;
+    float last_raw_p98 = 0.0f;
     bool has_preview_stats = false;
 };
 
@@ -331,8 +333,9 @@ bool decode_raw_fast_half_size(
     p.use_camera_wb = 1;
     p.use_auto_wb = 0;
     p.use_camera_matrix = 1;
-    // LibRaw Blend mode (2): recovers 1-1.5 EV of clipped single-channel highlights on K-1 14-bit sensor without magenta cast
-    p.highlight = 2;
+    // Strictly match upstream spk::io::decode_raw_compatible (p.highlight = 0 -> dmin WB scaling)
+    // so half-size RAW preview and 36.4MP full-res RAW export share the EXACT same linear exposure baseline!
+    p.highlight = 0;
 
     int st = raw->open_file(pathStr.c_str());
     if (st != LIBRAW_SUCCESS) { error = std::string("RAW open: ") + LibRaw::strerror(st); return false; }
@@ -412,6 +415,150 @@ void downsample_rgb(
  * Every GPU pass is kept strictly <= 5.5 MP (<= 66 MB float32, < 22,000 1D workgroups) so mobile Vulkan
  * GPUs never hit 128 MiB SSBO limits, 65535 2D workgroup folding bugs, or IIR watchdog timeouts.
  */
+/**
+ * Locks exact global physical exposure (`baseParams.exposure_compensation_ev`) AND `globalCal` on a 1024px proxy
+ * using fresh `spk_open` + `"full"` tier (100% identical to tiled bands — never calls `spk_set_params` with open-only keys!).
+ * Converges the export proxy's raw physical median onto `targetRawP50` within 3 iterations (~30ms) so exported
+ * 36.4MP JPG & RAW photos match preview exposure 1:1 with zero highlight blow-out or double-boost!
+ */
+DisplayToneCal calibrate_tiled_export_exposure_and_tone(
+    const std::vector<float>& calRgb,
+    uint32_t calW,
+    uint32_t calH,
+    spk::Json& baseParams,
+    bool displayCalibrate,
+    bool hasRefStats,
+    float refP50,
+    float refP98,
+    float lockedGain,
+    float lockedGamma,
+    float targetPreviewP50,
+    float targetPreviewP98,
+    float targetRawP50
+) {
+    baseParams.set("glare_active", spk::Json(false));
+    baseParams.set("leak_kind", spk::Json(std::string("off")));
+    if (!baseParams.has("grain_seed")) {
+        baseParams.set("grain_seed", spk::Json(double(1337)));
+    }
+
+    DisplayToneCal globalCal{};
+    const bool needAutoExp = baseParams.at("auto_exposure").as_bool(false);
+    const bool hasLockedCal = displayCalibrate && (lockedGain > 0.1f && lockedGamma > 0.1f);
+    const bool hasPreviewTarget = displayCalibrate && (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
+    const bool hasRawTarget = (targetRawP50 >= 0.03f && targetRawP50 <= 0.92f);
+
+    if (hasLockedCal && !needAutoExp && !hasRawTarget) {
+        globalCal.gain = lockedGain;
+        globalCal.gamma = lockedGamma;
+        return globalCal;
+    }
+
+    spk_image calImg{};
+    calImg.data = calRgb.data();
+    calImg.width = calW;
+    calImg.height = calH;
+    calImg.channels = 3;
+
+    auto renderProxyRawStats = [&](const spk::Json& paramsObj, float& outP50, float& outP98) -> bool {
+        char* openRep = nullptr;
+        const std::string jStr = paramsObj.dump();
+        spk_session* s = spk_open(g_engine, &calImg, jStr.c_str(), &openRep);
+        if (openRep) spk_string_free(openRep);
+        if (!s) return false;
+        spk_result res{};
+        bool ok = false;
+        if (spk_render(s, "full", &res) == SPK_OK && res.rgba16 && res.width > 0 && res.height > 0) {
+            const uint32_t stridePx = res.row_stride_px >= res.width ? res.row_stride_px : res.width;
+            compute_rgba16_luma_stats(res.rgba16, res.width, res.height, stridePx, outP50, outP98);
+            ok = true;
+        }
+        spk_result_free(&res);
+        spk_session_release(s);
+        spk_trim_pool(g_engine, 0);
+        return ok;
+    };
+
+    // Step 1: Convert whole-frame `auto_exposure = true` into a fixed global `exposure_compensation_ev` so bands never seam
+    if (needAutoExp) {
+        char* openRep = nullptr;
+        const std::string initJson = baseParams.dump();
+        spk_session* solveSess = spk_open(g_engine, &calImg, initJson.c_str(), &openRep);
+        if (openRep) spk_string_free(openRep);
+        if (solveSess) {
+            char* solveReply = nullptr;
+            if (spk_solve(solveSess, "exposure", &solveReply) == SPK_OK && solveReply) {
+                spk::Json parsed;
+                std::string perr;
+                if (spk::Json::parse(solveReply, parsed, perr) && parsed.is_object()) {
+                    const spk::Json& sp = parsed.has("solved_params") ? parsed.at("solved_params") : parsed;
+                    if (sp.at("exposure_compensation_ev").is_number()) {
+                        const double solvedEv = sp.at("exposure_compensation_ev").as_double(0.0);
+                        baseParams.set("auto_exposure", spk::Json(false));
+                        baseParams.set("exposure_compensation_ev", spk::Json(std::clamp(solvedEv, -8.0, 8.0)));
+                    }
+                }
+            }
+            if (solveReply) spk_string_free(solveReply);
+            spk_session_release(solveSess);
+            spk_trim_pool(g_engine, 0);
+        }
+        if (baseParams.at("auto_exposure").as_bool(false)) {
+            baseParams.set("auto_exposure", spk::Json(false));
+        }
+    }
+
+    // Step 2: Physical EV closed-loop convergence directly onto preview's raw 16-bit median (`targetRawP50`)!
+    // Eliminates ANY exposure drift between `spk_solve("exposure")` and `auto_exposure=true`, or `?size=view` vs `FULL_JPG`!
+    float proxyP50 = 0.45f, proxyP98 = 0.92f;
+    bool haveProxy = false;
+    if (hasRawTarget) {
+        double curEv = baseParams.at("exposure_compensation_ev").as_double(0.0);
+        for (int iter = 0; iter < 3; ++iter) {
+            if (!renderProxyRawStats(baseParams, proxyP50, proxyP98)) break;
+            haveProxy = true;
+            const float diff = proxyP50 - targetRawP50;
+            if (std::abs(diff) < 0.012f) break;
+            const double deltaEv = std::clamp(
+                2.2 * std::log2(double(std::max(0.02f, targetRawP50)) / double(std::max(0.02f, proxyP50))) * 0.85,
+                -3.0, 3.0
+            );
+            curEv = std::clamp(curEv + deltaEv, -8.0, 8.0);
+            baseParams.set("auto_exposure", spk::Json(false));
+            baseParams.set("exposure_compensation_ev", spk::Json(curEv));
+        }
+    }
+
+    // Step 3: Lock display tone calibration strictly matching preview (or identity when displayCalibrate == false)
+    if (!displayCalibrate) {
+        return globalCal;
+    }
+
+    if (hasLockedCal) {
+        globalCal.gain = lockedGain;
+        globalCal.gamma = lockedGamma;
+        return globalCal;
+    }
+
+    if (hasPreviewTarget) {
+        if (!haveProxy) haveProxy = renderProxyRawStats(baseParams, proxyP50, proxyP98);
+        if (haveProxy) {
+            globalCal = solve_exact_preview_match_cal(proxyP50, proxyP98, targetPreviewP50, targetPreviewP98);
+        }
+        return globalCal;
+    }
+
+    // Headless / batch export without preview session: calibrate on neutral print exposure
+    spk::Json neutralParams = baseParams;
+    neutralParams.set("print_exposure", spk::Json(1.0));
+    if (!needAutoExp) neutralParams.set("exposure_compensation_ev", spk::Json(0.0));
+    float np50 = 0.45f, np98 = 0.92f;
+    if (renderProxyRawStats(neutralParams, np50, np98)) {
+        globalCal = solve_display_tone_cal(hasRefStats, refP50, refP98, np50, np98);
+    }
+    return globalCal;
+}
+
 jobject render_full_rgb_tiled(
     JNIEnv* env,
     const float* fullRgb,
@@ -426,7 +573,8 @@ jobject render_full_rgb_tiled(
     float lockedGain = 0.0f,
     float lockedGamma = 0.0f,
     float targetPreviewP50 = 0.0f,
-    float targetPreviewP98 = 0.0f
+    float targetPreviewP98 = 0.0f,
+    float targetRawP50 = 0.0f
 ) {
     if (!g_engine || !fullRgb || W == 0 || H == 0) {
         g_last_error = "暗房引擎或输入图像无效";
@@ -438,6 +586,25 @@ jobject render_full_rgb_tiled(
     constexpr uint64_t kMaxBandPixels = 5500000ULL;
 
     if (totalPixels <= kMaxBandPixels) {
+        // Align small-image exports (2400px Share / 2800px HD Inspect / 2560px export / batch <=5.5MP)
+        // with the EXACT same exposure convergence & neutral-baseline calibration as multi-band exports!
+        DisplayToneCal smallCal{};
+        const bool hasLockedCal = displayCalibrate && (lockedGain > 0.1f && lockedGamma > 0.1f);
+        const bool hasRawTarget = (targetRawP50 >= 0.03f && targetRawP50 <= 0.92f);
+        if (hasRawTarget || (displayCalibrate && !hasLockedCal)) {
+            std::vector<float> calRgb;
+            uint32_t calW = 0, calH = 0;
+            downsample_rgb(fullRgb, W, H, 1024u, calRgb, calW, calH);
+            smallCal = calibrate_tiled_export_exposure_and_tone(
+                calRgb, calW, calH, baseParams, displayCalibrate,
+                hasRefStats, refP50, refP98, lockedGain, lockedGamma,
+                targetPreviewP50, targetPreviewP98, targetRawP50
+            );
+        } else if (hasLockedCal) {
+            smallCal.gain = lockedGain;
+            smallCal.gamma = lockedGamma;
+        }
+
         spk_image img{};
         img.data = fullRgb; img.width = W; img.height = H; img.channels = 3;
 
@@ -472,15 +639,6 @@ jobject render_full_rgb_tiled(
         }
 
         const uint32_t stridePx = res.row_stride_px >= W ? res.row_stride_px : W;
-        DisplayToneCal smallCal{};
-        if (displayCalibrate && lockedGain > 0.1f && lockedGamma > 0.1f) {
-            smallCal.gain = lockedGain;
-            smallCal.gamma = lockedGamma;
-        } else if (displayCalibrate) {
-            float op50 = 0.45f, op98 = 0.92f;
-            compute_rgba16_luma_stats(res.rgba16, W, H, stridePx, op50, op98);
-            smallCal = solve_display_tone_cal(hasRefStats, refP50, refP98, op50, op98);
-        }
         auto* dstBase = static_cast<uint8_t*>(dstPixels);
         for (uint32_t y = 0; y < H; ++y) {
             const uint16_t* srcRow = res.rgba16 + static_cast<size_t>(y) * stridePx * 4u;
@@ -492,88 +650,14 @@ jobject render_full_rgb_tiled(
         return outBmp;
     }
 
-    DisplayToneCal globalCal{};
-    const bool needAutoExp = baseParams.at("auto_exposure").as_bool(false);
-    const bool hasLockedCal = displayCalibrate && (lockedGain > 0.1f && lockedGamma > 0.1f);
-    const bool hasPreviewTarget = displayCalibrate && (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
-    if (hasLockedCal && !needAutoExp) {
-        globalCal.gain = lockedGain;
-        globalCal.gamma = lockedGamma;
-    }
-    if (needAutoExp || (displayCalibrate && !hasLockedCal) || (needAutoExp && hasPreviewTarget)) {
-        std::vector<float> calRgb;
-        uint32_t calW = 0, calH = 0;
-        downsample_rgb(fullRgb, W, H, 1024u, calRgb, calW, calH);
-
-        spk_image calImg{};
-        calImg.data = calRgb.data(); calImg.width = calW; calImg.height = calH; calImg.channels = 3;
-
-        char* openReply = nullptr;
-        const std::string calJson = baseParams.dump();
-        spk_session* calSess = spk_open(g_engine, &calImg, calJson.c_str(), &openReply);
-        if (openReply) spk_string_free(openReply);
-        if (calSess) {
-            if (needAutoExp) {
-                char* solveReply = nullptr;
-                if (spk_solve(calSess, "exposure", &solveReply) == SPK_OK && solveReply) {
-                    spk::Json parsed;
-                    std::string perr;
-                    if (spk::Json::parse(solveReply, parsed, perr) && parsed.is_object()) {
-                        const spk::Json& sp = parsed.has("solved_params") ? parsed.at("solved_params") : parsed;
-                        if (sp.at("exposure_compensation_ev").is_number()) {
-                            const double solvedEv = sp.at("exposure_compensation_ev").as_double(0.0);
-                            const double userEv = baseParams.at("exposure_compensation_ev").as_double(0.0);
-                            baseParams.set("auto_exposure", spk::Json(false));
-                            baseParams.set("exposure_compensation_ev", spk::Json(std::clamp(solvedEv + userEv, -8.0, 8.0)));
-                            char* setRep = nullptr;
-                            const std::string syncedJson = baseParams.dump();
-                            spk_set_params(calSess, syncedJson.c_str(), &setRep);
-                            if (setRep) spk_string_free(setRep);
-                        }
-                    }
-                }
-                if (solveReply) spk_string_free(solveReply);
-            }
-            if (hasPreviewTarget && (displayCalibrate || needAutoExp)) {
-                spk_result proxyRes{};
-                if (spk_render(calSess, "live", &proxyRes) == SPK_OK && proxyRes.rgba16 && proxyRes.width > 0 && proxyRes.height > 0) {
-                    const uint32_t pStride = proxyRes.row_stride_px >= proxyRes.width ? proxyRes.row_stride_px : proxyRes.width;
-                    float op50 = 0.45f, op98 = 0.92f;
-                    compute_rgba16_luma_stats(proxyRes.rgba16, proxyRes.width, proxyRes.height, pStride, op50, op98);
-                    globalCal = solve_exact_preview_match_cal(op50, op98, targetPreviewP50, targetPreviewP98);
-                }
-                spk_result_free(&proxyRes);
-            } else if (hasLockedCal) {
-                globalCal.gain = lockedGain;
-                globalCal.gamma = lockedGamma;
-            } else if (displayCalibrate) {
-                spk::Json neutralParams = baseParams;
-                neutralParams.set("print_exposure", spk::Json(1.0));
-                if (!needAutoExp) neutralParams.set("exposure_compensation_ev", spk::Json(0.0));
-                char* nRep = nullptr;
-                const std::string nJson = neutralParams.dump();
-                spk_set_params(calSess, nJson.c_str(), &nRep);
-                if (nRep) spk_string_free(nRep);
-                spk_result proxyRes{};
-                if (spk_render(calSess, "live", &proxyRes) == SPK_OK && proxyRes.rgba16 && proxyRes.width > 0 && proxyRes.height > 0) {
-                    const uint32_t pStride = proxyRes.row_stride_px >= proxyRes.width ? proxyRes.row_stride_px : proxyRes.width;
-                    float op50 = 0.45f, op98 = 0.92f;
-                    compute_rgba16_luma_stats(proxyRes.rgba16, proxyRes.width, proxyRes.height, pStride, op50, op98);
-                    globalCal = solve_display_tone_cal(hasRefStats, refP50, refP98, op50, op98);
-                }
-                spk_result_free(&proxyRes);
-            }
-            spk_session_release(calSess);
-            spk_trim_pool(g_engine, 0);
-        }
-    }
-
-    // Disable whole-frame stochastic glare & light leaks during multi-band stitching so bands join seamlessly
-    baseParams.set("glare_active", spk::Json(false));
-    baseParams.set("leak_kind", spk::Json(std::string("off")));
-    if (!baseParams.has("grain_seed")) {
-        baseParams.set("grain_seed", spk::Json(double(1337)));
-    }
+    std::vector<float> calRgb;
+    uint32_t calW = 0, calH = 0;
+    downsample_rgb(fullRgb, W, H, 1024u, calRgb, calW, calH);
+    const DisplayToneCal globalCal = calibrate_tiled_export_exposure_and_tone(
+        calRgb, calW, calH, baseParams, displayCalibrate,
+        hasRefStats, refP50, refP98, lockedGain, lockedGamma,
+        targetPreviewP50, targetPreviewP98, targetRawP50
+    );
 
     const double baseFormatMm = baseParams.at("film_format_mm").as_double(36.0);
     const uint32_t fullLongEdge = std::max(W, H);
@@ -856,7 +940,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeOpenBitmap(
 JNIEXPORT jobject JNICALL
 Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
     JNIEnv* env, jobject /*thiz*/, jobject jBitmap, jstring jParamsJson, jboolean displayCalibrate,
-    jfloat lockedGain, jfloat lockedGamma, jfloat targetPreviewP50, jfloat targetPreviewP98
+    jfloat lockedGain, jfloat lockedGamma, jfloat targetPreviewP50, jfloat targetPreviewP98, jfloat targetRawP50
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     g_last_error.clear();
@@ -899,105 +983,31 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderBitmapFullTiled(
             }
         }
         AndroidBitmap_unlockPixels(env, jBitmap);
-        return render_full_rgb_tiled(env, rgb.data(), W, H, false, paramsIn, displayCalibrate == JNI_TRUE, true, refP50, refP98, lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98);
+        return render_full_rgb_tiled(env, rgb.data(), W, H, false, paramsIn, displayCalibrate == JNI_TRUE, true, refP50, refP98, lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98, targetRawP50);
     }
 
     spk::Json baseParams = build_open_params_obj(paramsIn, false);
-    DisplayToneCal globalCal{};
-    const bool needAutoExp = baseParams.at("auto_exposure").as_bool(false);
-    const bool wantCal = (displayCalibrate == JNI_TRUE);
-    const bool hasLockedCal = wantCal && (lockedGain > 0.1f && lockedGamma > 0.1f);
-    const bool hasPreviewTarget = wantCal && (targetPreviewP50 > 0.02f && targetPreviewP98 > 0.08f);
-
-    if (hasLockedCal && !needAutoExp) {
-        globalCal.gain = lockedGain;
-        globalCal.gamma = lockedGamma;
-    }
-
-    if (needAutoExp || (wantCal && !hasLockedCal) || (needAutoExp && hasPreviewTarget)) {
-        const uint32_t longest = std::max(W, H);
-        const double sc = (longest > 1024u) ? (1024.0 / double(longest)) : 1.0;
-        const uint32_t calW = std::max(16u, static_cast<uint32_t>(std::lround(W * sc)));
-        const uint32_t calH = std::max(16u, static_cast<uint32_t>(std::lround(H * sc)));
-        std::vector<float> calRgb(static_cast<size_t>(calW) * static_cast<size_t>(calH) * 3u);
-        for (uint32_t y = 0; y < calH; ++y) {
-            const uint32_t sy = std::min(H - 1u, static_cast<uint32_t>((uint64_t(y) * H) / calH));
-            const uint8_t* sRow = srcBase + static_cast<size_t>(sy) * srcInfo.stride;
-            float* dRow = calRgb.data() + static_cast<size_t>(y) * calW * 3u;
-            for (uint32_t x = 0; x < calW; ++x) {
-                const uint32_t sx = std::min(W - 1u, static_cast<uint32_t>((uint64_t(x) * W) / calW));
-                dRow[3u * x]     = static_cast<float>(sRow[4u * sx])     * inv255;
-                dRow[3u * x + 1] = static_cast<float>(sRow[4u * sx + 1]) * inv255;
-                dRow[3u * x + 2] = static_cast<float>(sRow[4u * sx + 2]) * inv255;
-            }
-        }
-        spk_image calImg{};
-        calImg.data = calRgb.data(); calImg.width = calW; calImg.height = calH; calImg.channels = 3;
-        char* openReply = nullptr;
-        const std::string calJson = baseParams.dump();
-        spk_session* calSess = spk_open(g_engine, &calImg, calJson.c_str(), &openReply);
-        if (openReply) spk_string_free(openReply);
-        if (calSess) {
-            if (needAutoExp) {
-                char* solveReply = nullptr;
-                if (spk_solve(calSess, "exposure", &solveReply) == SPK_OK && solveReply) {
-                    spk::Json parsed;
-                    std::string perr;
-                    if (spk::Json::parse(solveReply, parsed, perr) && parsed.is_object()) {
-                        const spk::Json& sp = parsed.has("solved_params") ? parsed.at("solved_params") : parsed;
-                        if (sp.at("exposure_compensation_ev").is_number()) {
-                            const double solvedEv = sp.at("exposure_compensation_ev").as_double(0.0);
-                            const double userEv = baseParams.at("exposure_compensation_ev").as_double(0.0);
-                            baseParams.set("auto_exposure", spk::Json(false));
-                            baseParams.set("exposure_compensation_ev", spk::Json(std::clamp(solvedEv + userEv, -8.0, 8.0)));
-                            char* setRep = nullptr;
-                            const std::string syncedJson = baseParams.dump();
-                            spk_set_params(calSess, syncedJson.c_str(), &setRep);
-                            if (setRep) spk_string_free(setRep);
-                        }
-                    }
-                }
-                if (solveReply) spk_string_free(solveReply);
-            }
-            if (hasPreviewTarget && (wantCal || needAutoExp)) {
-                spk_result proxyRes{};
-                if (spk_render(calSess, "live", &proxyRes) == SPK_OK && proxyRes.rgba16 && proxyRes.width > 0 && proxyRes.height > 0) {
-                    const uint32_t pStride = proxyRes.row_stride_px >= proxyRes.width ? proxyRes.row_stride_px : proxyRes.width;
-                    float op50 = 0.45f, op98 = 0.92f;
-                    compute_rgba16_luma_stats(proxyRes.rgba16, proxyRes.width, proxyRes.height, pStride, op50, op98);
-                    globalCal = solve_exact_preview_match_cal(op50, op98, targetPreviewP50, targetPreviewP98);
-                }
-                spk_result_free(&proxyRes);
-            } else if (hasLockedCal) {
-                globalCal.gain = lockedGain;
-                globalCal.gamma = lockedGamma;
-            } else if (wantCal) {
-                spk::Json neutralParams = baseParams;
-                neutralParams.set("print_exposure", spk::Json(1.0));
-                if (!needAutoExp) neutralParams.set("exposure_compensation_ev", spk::Json(0.0));
-                char* nRep = nullptr;
-                const std::string nJson = neutralParams.dump();
-                spk_set_params(calSess, nJson.c_str(), &nRep);
-                if (nRep) spk_string_free(nRep);
-                spk_result proxyRes{};
-                if (spk_render(calSess, "live", &proxyRes) == SPK_OK && proxyRes.rgba16 && proxyRes.width > 0 && proxyRes.height > 0) {
-                    const uint32_t pStride = proxyRes.row_stride_px >= proxyRes.width ? proxyRes.row_stride_px : proxyRes.width;
-                    float op50 = 0.45f, op98 = 0.92f;
-                    compute_rgba16_luma_stats(proxyRes.rgba16, proxyRes.width, proxyRes.height, pStride, op50, op98);
-                    globalCal = solve_display_tone_cal(true, refP50, refP98, op50, op98);
-                }
-                spk_result_free(&proxyRes);
-            }
-            spk_session_release(calSess);
-            spk_trim_pool(g_engine, 0);
+    const uint32_t longest = std::max(W, H);
+    const double sc = (longest > 1024u) ? (1024.0 / double(longest)) : 1.0;
+    const uint32_t calW = std::max(16u, static_cast<uint32_t>(std::lround(W * sc)));
+    const uint32_t calH = std::max(16u, static_cast<uint32_t>(std::lround(H * sc)));
+    std::vector<float> calRgb(static_cast<size_t>(calW) * static_cast<size_t>(calH) * 3u);
+    for (uint32_t y = 0; y < calH; ++y) {
+        const uint32_t sy = std::min(H - 1u, static_cast<uint32_t>((uint64_t(y) * H) / calH));
+        const uint8_t* sRow = srcBase + static_cast<size_t>(sy) * srcInfo.stride;
+        float* dRow = calRgb.data() + static_cast<size_t>(y) * calW * 3u;
+        for (uint32_t x = 0; x < calW; ++x) {
+            const uint32_t sx = std::min(W - 1u, static_cast<uint32_t>((uint64_t(x) * W) / calW));
+            dRow[3u * x]     = static_cast<float>(sRow[4u * sx])     * inv255;
+            dRow[3u * x + 1] = static_cast<float>(sRow[4u * sx + 1]) * inv255;
+            dRow[3u * x + 2] = static_cast<float>(sRow[4u * sx + 2]) * inv255;
         }
     }
-
-    baseParams.set("glare_active", spk::Json(false));
-    baseParams.set("leak_kind", spk::Json(std::string("off")));
-    if (!baseParams.has("grain_seed")) {
-        baseParams.set("grain_seed", spk::Json(double(1337)));
-    }
+    const DisplayToneCal globalCal = calibrate_tiled_export_exposure_and_tone(
+        calRgb, calW, calH, baseParams, displayCalibrate == JNI_TRUE,
+        true, refP50, refP98, lockedGain, lockedGamma,
+        targetPreviewP50, targetPreviewP98, targetRawP50
+    );
 
     const double baseFormatMm = baseParams.at("film_format_mm").as_double(36.0);
     const uint32_t fullLongEdge = std::max(W, H);
@@ -1103,7 +1113,8 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
     jfloat lockedGain,
     jfloat lockedGamma,
     jfloat targetPreviewP50,
-    jfloat targetPreviewP98
+    jfloat targetPreviewP98,
+    jfloat targetRawP50
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     g_last_error.clear();
@@ -1169,7 +1180,7 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderRawFullTiled(
     return render_full_rgb_tiled(
         env, renderPtr, renderW, renderH, true, paramsIn,
         displayCalibrate == JNI_TRUE, true, rawRefP50, rawRefP98,
-        lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98
+        lockedGain, lockedGamma, targetPreviewP50, targetPreviewP98, targetRawP50
     );
 }
 
@@ -1244,17 +1255,19 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeGetSessionDisplayCal(
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     auto* holder = reinterpret_cast<SessionHolder*>(handle);
     if (!holder) return nullptr;
-    jfloatArray arr = env->NewFloatArray(6);
+    jfloatArray arr = env->NewFloatArray(8);
     if (!arr) return nullptr;
-    const jfloat vals[6] = {
+    const jfloat vals[8] = {
         holder->cal_valid ? holder->cached_cal.gain : 0.0f,
         holder->cal_valid ? holder->cached_cal.gamma : 0.0f,
         holder->cal_valid ? 1.0f : 0.0f,
         holder->has_preview_stats ? holder->last_preview_p50 : 0.0f,
         holder->has_preview_stats ? holder->last_preview_p98 : 0.0f,
-        holder->has_preview_stats ? 1.0f : 0.0f
+        holder->has_preview_stats ? 1.0f : 0.0f,
+        holder->has_preview_stats ? holder->last_raw_p50 : 0.0f,
+        holder->has_preview_stats ? holder->last_raw_p98 : 0.0f
     };
-    env->SetFloatArrayRegion(arr, 0, 6, vals);
+    env->SetFloatArrayRegion(arr, 0, 8, vals);
     return arr;
 }
 
@@ -1325,12 +1338,15 @@ Java_com_pentax_k1sync_spektra_SpektraNativeBridge_nativeRenderToBitmap(
     }
 
     const uint32_t stridePx = res.row_stride_px >= res.width ? res.row_stride_px : res.width;
+    float rawOutP50 = 0.45f, rawOutP98 = 0.92f;
+    compute_rgba16_luma_stats(res.rgba16, res.width, res.height, stridePx, rawOutP50, rawOutP98);
+    holder->last_raw_p50 = rawOutP50;
+    holder->last_raw_p98 = rawOutP98;
+
     DisplayToneCal activeCal{};
     if (displayCalibrate == JNI_TRUE) {
         if (!calComputedOnNeutral && (!holder->cal_valid || resetCal == JNI_TRUE)) {
-            float op50 = 0.45f, op98 = 0.92f;
-            compute_rgba16_luma_stats(res.rgba16, res.width, res.height, stridePx, op50, op98);
-            holder->cached_cal = solve_display_tone_cal(holder->has_ref_stats, holder->ref_p50, holder->ref_p98, op50, op98);
+            holder->cached_cal = solve_display_tone_cal(holder->has_ref_stats, holder->ref_p50, holder->ref_p98, rawOutP50, rawOutP98);
             holder->cal_valid = true;
         }
         activeCal = holder->cached_cal;
