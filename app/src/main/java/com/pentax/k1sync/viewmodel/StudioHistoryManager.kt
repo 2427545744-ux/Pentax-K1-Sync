@@ -15,7 +15,9 @@ data class StudioEditSnapshot(
     val spektraParams: SpektraDarkroomParams,
     val postTone: PostToneConfig,
     val cropConfig: CropStraightenConfig,
-    val config: WatermarkConfig
+    val config: WatermarkConfig,
+    val autoExposureBeforeSceneLat: Boolean = true,
+    val manualEvBeforeSceneLat: Float = 0f
 )
 
 /**

@@ -1,11 +1,12 @@
 package com.pentax.k1sync
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.view.KeyEvent
-import android.view.WindowManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -99,7 +100,9 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
         )
-        requestRuntimePermissions()
+        if (savedInstanceState == null) {
+            requestRuntimePermissions()
+        }
 
         setContent {
             PentaxK1Theme {
@@ -110,24 +113,38 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            if (mainViewModel.onVolumeShutterPressed()) {
+            if (mainViewModel.isVolumeShutterActive()) {
+                if (event?.repeatCount == 0) {
+                    mainViewModel.onVolumeShutterPressed()
+                }
                 return true
             }
         }
         return super.onKeyDown(keyCode, event)
     }
 
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (mainViewModel.isVolumeShutterActive()) {
+                return true
+            }
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
     private fun requestRuntimePermissions() {
         val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms += Manifest.permission.POST_NOTIFICATIONS
-            perms += Manifest.permission.READ_MEDIA_IMAGES
         } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             perms += Manifest.permission.WRITE_EXTERNAL_STORAGE
             perms += Manifest.permission.READ_EXTERNAL_STORAGE
         }
-        if (perms.isNotEmpty()) {
-            permissionLauncher.launch(perms.toTypedArray())
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
         }
     }
 }
@@ -139,28 +156,28 @@ fun K1SyncRootScreen(viewModel: MainViewModel = viewModel()) {
     val keepScreenOn by viewModel.keepScreenOn.collectAsState()
 
     val currentView = LocalView.current
+    val activityRef = currentView.context as? android.app.Activity
     DisposableEffect(currentView, keepScreenOn) {
-        val window = (currentView.context as? android.app.Activity)?.window
-        if (keepScreenOn) {
-            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
+        currentView.keepScreenOn = keepScreenOn
         onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            currentView.keepScreenOn = false
         }
     }
     val toastMsg by viewModel.toastMessage.collectAsState()
     val transferTasks by viewModel.transferTasks.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Lifecycle awareness: pause Live View & idle polling on ON_STOP; resume or auto-reconnect on ON_RESUME
+    // Lifecycle awareness: pause Live View & idle polling on ON_STOP (excluding rotation); resume or auto-reconnect on ON_RESUME
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> viewModel.onAppForegrounded()
-                Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded()
+                Lifecycle.Event.ON_STOP -> {
+                    if (activityRef?.isChangingConfigurations != true) {
+                        viewModel.onAppBackgrounded()
+                    }
+                }
                 else -> Unit
             }
         }
@@ -170,7 +187,6 @@ fun K1SyncRootScreen(viewModel: MainViewModel = viewModel()) {
 
     // Hierarchical Back Navigation: Overlays/MultiSelect/Dials -> Non-Gallery Tab -> Gallery double-back exit
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
-    val activityRef = currentView.context as? android.app.Activity
     BackHandler {
         if (activeTab != AppTab.GALLERY) {
             viewModel.selectTab(AppTab.GALLERY)

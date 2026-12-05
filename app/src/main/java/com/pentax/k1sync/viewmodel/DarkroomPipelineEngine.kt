@@ -101,7 +101,7 @@ object DarkroomPipelineEngine {
         val paramsJson = paramsJsonOverride ?: p.toEngineJson()
 
         if (state.isRawSource && !state.sourceRawPath.isNullOrBlank()) {
-            val maxEdgePx = exportMaxEdgeOverride ?: 0
+            val maxEdgePx = exportMaxEdgeOverride ?: if (state.config.highQualityExport) 0 else 2560
             onStatus(
                 if (maxEdgePx > 0) "LibRaw 14-bit 高清暗房演算中 (${maxEdgePx}px)..."
                 else "LibRaw 全分辨率 14-bit 分带暗房渲染中..."
@@ -148,6 +148,7 @@ object DarkroomPipelineEngine {
 
     /**
      * Unified finishing pass for any batch or transfer-queue image (Spektra or 3D LUT -> Crop -> PS Color -> Watermark).
+     * Returns null if Spektra rendering fails (never silently falls back to an ungraded image).
      * Caller owns recycling the returned Bitmap when it differs from `sourceBitmap`.
      */
     suspend fun renderBatchBitmap(
@@ -161,33 +162,46 @@ object DarkroomPipelineEngine {
         effectivePostTone: PostToneConfig,
         watermarkConfig: WatermarkConfig,
         maxLongEdge: Int?
-    ): Bitmap {
+    ): Bitmap? {
         val working = if (maxLongEdge != null) scaleBitmapToMaxEdge(sourceBitmap, maxLongEdge) else sourceBitmap
-        val graded: Bitmap = if (useSpektra) {
-            SpektraNativeBridge.nativeRenderBitmapFullTiled(working, batchSpektraJson, surroundMode) ?: working
-        } else {
-            CubeLutEngine.applyLut(working, lutPreset, lutIntensity)
+        var current: Bitmap = working
+        try {
+            val graded: Bitmap = if (useSpektra) {
+                SpektraNativeBridge.nativeRenderBitmapFullTiled(working, batchSpektraJson, surroundMode)
+                    ?: run {
+                        if (working !== sourceBitmap && !working.isRecycled) working.recycle()
+                        return null
+                    }
+            } else {
+                CubeLutEngine.applyLut(working, lutPreset, lutIntensity)
+            }
+            if (current !== sourceBitmap && graded !== current && !current.isRecycled) current.recycle()
+            current = graded
+
+            val cropped = ImageCropStraighten.apply(current, cropConfig)
+            if (current !== sourceBitmap && cropped !== current && !current.isRecycled) current.recycle()
+            current = cropped
+
+            val toned = PostDarkroomAdjuster.apply(
+                source = current,
+                tone = effectivePostTone,
+                showVintageDate = watermarkConfig.showVintageDateImprint,
+                dateStringRaw = watermarkConfig.dateTime
+            )
+            if (current !== sourceBitmap && toned !== current && !current.isRecycled) current.recycle()
+            current = toned
+
+            val finalBmp = if (watermarkConfig.watermarkEnabled) {
+                val marked = PentaxWatermarkRenderer.render(current, watermarkConfig, maxLongEdge = null)
+                if (current !== sourceBitmap && marked !== current && !current.isRecycled) current.recycle()
+                marked
+            } else {
+                current
+            }
+            return finalBmp
+        } catch (t: Throwable) {
+            if (current !== sourceBitmap && !current.isRecycled) current.recycle()
+            throw t
         }
-        if (working !== sourceBitmap && graded !== working) working.recycle()
-
-        val cropped = ImageCropStraighten.apply(graded, cropConfig)
-        if (graded !== sourceBitmap && cropped !== graded) graded.recycle()
-
-        val toned = PostDarkroomAdjuster.apply(
-            source = cropped,
-            tone = effectivePostTone,
-            showVintageDate = watermarkConfig.showVintageDateImprint,
-            dateStringRaw = watermarkConfig.dateTime
-        )
-        if (cropped !== sourceBitmap && toned !== cropped) cropped.recycle()
-
-        val finalBmp = if (watermarkConfig.watermarkEnabled) {
-            val marked = PentaxWatermarkRenderer.render(toned, watermarkConfig, maxLongEdge = null)
-            if (toned !== sourceBitmap && marked !== toned) toned.recycle()
-            marked
-        } else {
-            toned
-        }
-        return finalBmp
     }
 }

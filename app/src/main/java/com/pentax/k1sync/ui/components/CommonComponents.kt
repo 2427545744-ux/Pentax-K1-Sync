@@ -210,12 +210,14 @@ fun RgbHistogramView(
     ) {
         val bins = histogram.luma.size
         if (bins < 2) return@Canvas
-        val stepX = size.width / (bins - 1)
 
         fun drawChannel(values: FloatArray, color: Color) {
+            val count = minOf(bins, values.size)
+            if (count < 2) return
+            val stepX = size.width / (count - 1)
             val path = Path().apply {
                 moveTo(0f, size.height)
-                for (i in 0 until bins) {
+                for (i in 0 until count) {
                     lineTo(i * stepX, size.height * (1f - values[i].coerceIn(0f, 1f)))
                 }
                 lineTo(size.width, size.height)

@@ -68,7 +68,14 @@ data class WatermarkConfig(
         }
         if (shutterSpeed.isNotBlank()) {
             val s = shutterSpeed.trim().let { raw ->
-                if (raw.startsWith("1.") && !raw.contains("/")) "1/${raw.removePrefix("1.")}" else raw
+                val suffix = raw.removePrefix("1.")
+                if (raw.startsWith("1.") && !raw.contains("/") && !raw.endsWith("s", ignoreCase = true) &&
+                    suffix.length >= 2 && suffix.all { it.isDigit() }
+                ) {
+                    "1/$suffix"
+                } else {
+                    raw
+                }
             }
             parts += if (s.endsWith("s", ignoreCase = true)) s else "${s}s"
         }

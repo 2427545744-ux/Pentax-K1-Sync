@@ -7,8 +7,9 @@ import kotlin.math.min
 
 object FastStackBlur {
     fun blur(source: Bitmap, radius: Int): Bitmap {
+        if (source.isRecycled || source.width < 1 || source.height < 1) return source
         val r = radius.coerceIn(1, 60)
-        val bitmap = source.copy(Bitmap.Config.ARGB_8888, true)
+        val bitmap = source.copy(Bitmap.Config.ARGB_8888, true) ?: return source
         val w = bitmap.width
         val h = bitmap.height
         val pix = IntArray(w * h)

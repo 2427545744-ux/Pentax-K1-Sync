@@ -16,8 +16,8 @@ android {
         applicationId = "com.pentax.k1sync"
         minSdk = 28
         targetSdk = 35
-        versionCode = 49
-        versionName = "8.1.3"
+        versionCode = 50
+        versionName = "8.1.4"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -32,16 +32,18 @@ android {
                 cppFlags += listOf("-O3", "-fexceptions", "-frtti")
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
-                    "-DANDROID_PLATFORM=android-28"
+                    "-DANDROID_PLATFORM=android-28",
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
                 )
             }
         }
     }
 
     signingConfigs {
-        if (hasCustomReleaseKey) {
+        val ksPath = releaseKeystorePath
+        if (hasCustomReleaseKey && ksPath != null) {
             create("releaseCustom") {
-                storeFile = file(releaseKeystorePath!!)
+                storeFile = file(ksPath)
                 storePassword = System.getenv("SIGNING_STORE_PASSWORD") ?: ""
                 keyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: ""
                 keyPassword = System.getenv("SIGNING_KEY_PASSWORD") ?: ""
@@ -94,7 +96,7 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
     }
 }

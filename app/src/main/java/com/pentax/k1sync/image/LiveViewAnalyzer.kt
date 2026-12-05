@@ -27,7 +27,7 @@ object LiveViewAnalyzer {
                 frame,
                 (frame.width * scale).toInt().coerceAtLeast(2),
                 (frame.height * scale).toInt().coerceAtLeast(2),
-                false
+                true
             )
         } else {
             frame

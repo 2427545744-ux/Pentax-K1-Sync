@@ -8,10 +8,13 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
+import com.pentax.k1sync.BuildConfig
 import com.pentax.k1sync.model.PhotoExif
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.util.Locale
 import kotlin.math.roundToInt
 
 object MediaStoreSaver {
@@ -26,8 +29,8 @@ object MediaStoreSaver {
         isRaw: Boolean = false,
         subFolder: String = "PentaxK1",
         writer: suspend (OutputStream) -> Unit
-    ): Result<String> = runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    ): Result<String> = try {
+        val resultPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val (collectionUri, values, displayPath) = if (isRaw) {
                 Triple(
@@ -88,6 +91,11 @@ object MediaStoreSaver {
             MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
             outFile.absolutePath
         }
+        Result.success(resultPath)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
     }
 
     fun saveImageBytes(
@@ -149,7 +157,12 @@ object MediaStoreSaver {
             }
             val dir = File(baseDir, if (isRaw) "PentaxK1_RAW" else subFolder).apply { mkdirs() }
             val outFile = File(dir, fileName)
-            FileOutputStream(outFile).use { it.write(bytes) }
+            try {
+                FileOutputStream(outFile).use { it.write(bytes) }
+            } catch (t: Throwable) {
+                try { outFile.delete() } catch (_: Exception) {}
+                throw t
+            }
             MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
             outFile.absolutePath
         }
@@ -172,11 +185,11 @@ object MediaStoreSaver {
         val tempFile = File(context.cacheDir, "export_tmp_${System.nanoTime()}.jpg")
         try {
             FileOutputStream(tempFile).use { fos ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(75, 100), fos)
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(75, 100), fos)) {
+                    "JPEG 编码失败"
+                }
             }
-            if (exifToEmbed != null || artist.isNotBlank() || copyright.isNotBlank()) {
-                writeExifToFile(tempFile, exifToEmbed ?: PhotoExif(), artist, copyright)
-            }
+            writeExifToFile(tempFile, exifToEmbed ?: PhotoExif(), artist, copyright)
             saveFileToGallery(context, tempFile, fileName, subFolder = subFolder).getOrThrow()
         } finally {
             tempFile.delete()
@@ -218,10 +231,15 @@ object MediaStoreSaver {
             val baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
             val dir = File(baseDir, subFolder).apply { mkdirs() }
             val outFile = File(dir, fileName)
-            srcFile.inputStream().use { input ->
-                FileOutputStream(outFile).use { out ->
-                    input.copyTo(out, bufferSize = 64 * 1024)
+            try {
+                srcFile.inputStream().use { input ->
+                    FileOutputStream(outFile).use { out ->
+                        input.copyTo(out, bufferSize = 64 * 1024)
+                    }
                 }
+            } catch (t: Throwable) {
+                try { outFile.delete() } catch (_: Exception) {}
+                throw t
             }
             MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
             outFile.absolutePath
@@ -236,7 +254,7 @@ object MediaStoreSaver {
                 ei.setAttribute(ExifInterface.TAG_MAKE, "RICOH IMAGING COMPANY, LTD.")
             }
             ei.setAttribute(ExifInterface.TAG_MODEL, model)
-            ei.setAttribute(ExifInterface.TAG_SOFTWARE, "Pentax Lab v8.1.3")
+            ei.setAttribute(ExifInterface.TAG_SOFTWARE, "Pentax Lab v${BuildConfig.VERSION_NAME}")
             ei.setAttribute(ExifInterface.TAG_COLOR_SPACE, "1")
             if (artist.isNotBlank()) {
                 ei.setAttribute(ExifInterface.TAG_ARTIST, artist.trim())
@@ -272,11 +290,16 @@ object MediaStoreSaver {
     }
 
     private fun formatExifDateTime(raw: String): String? {
-        val clean = raw.trim().replace(".", ":").replace("-", ":").replace("T", " ")
-        // Match YYYY:MM:DD HH:MM:SS
-        val regex = Regex("""^(\d{4}:\d{2}:\d{2})\s+(\d{2}:\d{2}:\d{2})""")
-        val m = regex.find(clean)
-        return if (m != null) "${m.groupValues[1]} ${m.groupValues[2]}" else null
+        val clean = raw.trim().replace(".", ":").replace("-", ":").replace("/", ":").replace("T", " ")
+        val fullRegex = Regex("""^(\d{4}:\d{2}:\d{2})\s+(\d{2}:\d{2}:\d{2})""")
+        fullRegex.find(clean)?.let { m ->
+            return "${m.groupValues[1]} ${m.groupValues[2]}"
+        }
+        val shortRegex = Regex("""^(\d{4}:\d{2}:\d{2})\s+(\d{2}:\d{2})""")
+        shortRegex.find(clean)?.let { m ->
+            return "${m.groupValues[1]} ${m.groupValues[2]}:00"
+        }
+        return null
     }
 
     private fun parseFocalRational(raw: String): String? {
@@ -292,13 +315,25 @@ object MediaStoreSaver {
     }
 
     private fun parseExposureSeconds(raw: String): String? {
-        val clean = raw.trim().lowercase().removeSuffix("s")
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val hadSecondsSuffix = trimmed.endsWith("s", ignoreCase = true)
+        val clean = trimmed.lowercase(Locale.US).removeSuffix("s").trim()
         return try {
             if (clean.contains("/")) {
                 val p = clean.split("/")
                 val num = p[0].toDouble()
                 val den = p[1].toDouble()
-                if (den > 0.0) (num / den).toString() else null
+                if (den > 0.0 && num > 0.0) (num / den).toString() else null
+            } else if (!hadSecondsSuffix && clean.startsWith("1.")) {
+                val suffix = clean.removePrefix("1.")
+                if (suffix.length >= 2 && suffix.all { it.isDigit() }) {
+                    val den = suffix.toDouble()
+                    if (den > 0.0) (1.0 / den).toString() else null
+                } else {
+                    val v = clean.toDouble()
+                    if (v > 0.0) v.toString() else null
+                }
             } else {
                 val v = clean.toDouble()
                 if (v > 0.0) v.toString() else null

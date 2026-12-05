@@ -13,6 +13,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.pentax.k1sync.MainActivity
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class TransferForegroundService : Service() {
 
@@ -29,12 +30,20 @@ class TransferForegroundService : Service() {
         super.onDestroy()
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        isServiceActive.set(false)
+        shouldRun.set(false)
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        stopSelf(startId)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
                 isServiceActive.set(false)
+                shouldRun.set(false)
                 try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_UPDATE, ACTION_START -> {
@@ -42,6 +51,7 @@ class TransferForegroundService : Service() {
                 val progress = intent.getIntExtra(EXTRA_PROGRESS, 0)
                 val max = intent.getIntExtra(EXTRA_MAX, 100)
                 val detail = intent.getStringExtra(EXTRA_DETAIL) ?: "后台保活传输中..."
+                val intentGen = intent.getIntExtra(EXTRA_GEN, -1)
                 val notification = buildNotification(this, title, detail, progress, max)
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -52,6 +62,20 @@ class TransferForegroundService : Service() {
                     isServiceActive.set(true)
                 } catch (_: Exception) {
                     isServiceActive.set(false)
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                // If stop() was called while startForegroundService() was in flight, satisfy startForeground() first,
+                // then tear down immediately to avoid both ForegroundServiceDidNotStartInTimeException and stuck notifications.
+                if (!shouldRun.get() || (intentGen >= 0 && intentGen != runGeneration.get())) {
+                    isServiceActive.set(false)
+                    try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                    stopSelf(startId)
+                }
+            }
+            else -> {
+                if (!shouldRun.get()) {
+                    stopSelf(startId)
                 }
             }
         }
@@ -68,8 +92,11 @@ class TransferForegroundService : Service() {
         const val EXTRA_DETAIL = "extra_detail"
         const val EXTRA_PROGRESS = "extra_progress"
         const val EXTRA_MAX = "extra_max"
+        private const val EXTRA_GEN = "extra_gen"
 
         private val isServiceActive = AtomicBoolean(false)
+        private val shouldRun = AtomicBoolean(false)
+        private val runGeneration = AtomicInteger(0)
 
         private fun createChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -110,6 +137,7 @@ class TransferForegroundService : Service() {
                 .setOngoing(true)
                 .setSilent(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setProgress(max, progress, max <= 0)
                 .build()
         }
@@ -121,6 +149,8 @@ class TransferForegroundService : Service() {
         fun updateProgress(context: Context, title: String, detail: String, progress: Int, max: Int) {
             val appCtx = context.applicationContext
             createChannel(appCtx)
+            shouldRun.set(true)
+            val gen = runGeneration.get()
             if (isServiceActive.get()) {
                 try {
                     val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -135,6 +165,7 @@ class TransferForegroundService : Service() {
                 putExtra(EXTRA_DETAIL, detail)
                 putExtra(EXTRA_PROGRESS, progress)
                 putExtra(EXTRA_MAX, max)
+                putExtra(EXTRA_GEN, gen)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) appCtx.startForegroundService(intent)
@@ -151,6 +182,8 @@ class TransferForegroundService : Service() {
 
         fun stop(context: Context) {
             val appCtx = context.applicationContext
+            shouldRun.set(false)
+            runGeneration.incrementAndGet()
             isServiceActive.set(false)
             try {
                 appCtx.stopService(Intent(appCtx, TransferForegroundService::class.java))

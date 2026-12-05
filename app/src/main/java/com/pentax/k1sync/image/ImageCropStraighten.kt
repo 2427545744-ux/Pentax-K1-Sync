@@ -8,9 +8,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 import kotlin.math.sin
 
 enum class CropAspectRatio(val label: String, val ratio: Float?) {
@@ -97,32 +97,25 @@ object ImageCropStraighten {
         if (config.isIdentity) return@withContext source
 
         val turns = ((config.quarterTurns % 4) + 4) % 4
-        val base = if (turns != 0) {
-            val m = Matrix().apply { postRotate(turns * 90f) }
-            Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
-        } else {
-            source
-        }
-
         val g = computeGeometry(source.width, source.height, config)
         val px = config.panX.coerceIn(-1f, 1f)
         val py = config.panY.coerceIn(-1f, 1f)
         val srcCx = g.baseW * 0.5f - px * g.maxShiftX
         val srcCy = g.baseH * 0.5f - py * g.maxShiftY
 
-        val outW = g.cropW.roundToInt().coerceAtLeast(16)
-        val outH = g.cropH.roundToInt().coerceAtLeast(16)
+        val outW = floor(g.cropW).toInt().coerceAtLeast(16)
+        val outH = floor(g.cropH).toInt().coerceAtLeast(16)
 
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val matrix = Matrix().apply {
-            postTranslate(-srcCx, -srcCy)
+            postTranslate(-source.width * 0.5f, -source.height * 0.5f)
+            if (turns != 0) postRotate(turns * 90f)
+            postTranslate(g.baseW * 0.5f - srcCx, g.baseH * 0.5f - srcCy)
             postRotate(g.angleDeg)
             postTranslate(outW * 0.5f, outH * 0.5f)
         }
-        canvas.drawBitmap(base, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-
-        if (base !== source) base.recycle()
+        canvas.drawBitmap(source, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
         out
     }
 }

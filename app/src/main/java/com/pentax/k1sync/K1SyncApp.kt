@@ -29,4 +29,14 @@ class K1SyncApp : Application() {
             binder, apiClient, mockRepo, thumbCache, previewCache, historyStore, favoriteStore, prefsStore
         )
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::repository.isInitialized && level >= TRIM_MEMORY_UI_HIDDEN) {
+            repository.previewCache.clear()
+            if (level >= TRIM_MEMORY_BACKGROUND) {
+                repository.thumbCache.trimMemory()
+            }
+        }
+    }
 }

@@ -617,8 +617,9 @@ object PostDarkroomAdjuster {
             g = targetLum + ((g - targetLum) * targetLum) / denom
             b = targetLum + ((b - targetLum) * targetLum) / denom
         }
-        if (x > 1f) {
-            val denom = (x - targetLum).coerceAtLeast(1e-5f)
+        val x2 = max(r, max(g, b))
+        if (x2 > 1f) {
+            val denom = (x2 - targetLum).coerceAtLeast(1e-5f)
             val oneMinusL = 1f - targetLum
             r = targetLum + ((r - targetLum) * oneMinusL) / denom
             g = targetLum + ((g - targetLum) * oneMinusL) / denom
@@ -733,26 +734,29 @@ object PostDarkroomAdjuster {
                 var v = lv
                 if (abs(sh) >= 0.01f) {
                     val mask = (1f - v).pow(2.4f)
-                    v += sh * 0.34f * mask * (0.25f + 0.75f * v * 2f).coerceAtMost(1f)
+                    // Smooth zero-anchored ramp prevents washing out pure black AND prevents negative v -> NaN in highlights pow()!
+                    val shadowRamp = (v * 4f).coerceIn(0f, 1f)
+                    v = (v + sh * 0.34f * mask * shadowRamp).coerceIn(0f, 1f)
                 }
                 if (abs(hi) >= 0.01f) {
-                    val mask = v.pow(2.4f)
-                    v += hi * 0.30f * mask * (1.15f - 0.15f * v)
+                    val mask = v.coerceIn(0f, 1f).pow(2.4f)
+                    v = (v + hi * 0.30f * mask * (1.15f - 0.15f * v)).coerceIn(0f, 1f)
                 }
                 if (abs(blk) >= 0.01f) {
                     val wBlk = (1f - (v / 0.55f).coerceIn(0f, 1f)).pow(2.2f)
-                    v += blk * 0.14f * wBlk
+                    v = (v + blk * 0.14f * wBlk).coerceIn(0f, 1f)
                 }
                 if (abs(wht) >= 0.01f) {
                     val wWht = (((v - 0.45f) / 0.55f).coerceIn(0f, 1f)).pow(2.0f)
-                    v += wht * 0.16f * wWht
+                    v = (v + wht * 0.16f * wWht).coerceIn(0f, 1f)
                 }
-                v = v.coerceIn(0f, 1f)
+                v = if (v.isFinite()) v.coerceIn(0f, 1f) else lv
                 if (abs(ct) >= 0.01f) {
                     val sCurve = v * v * (3f - 2f * v)
                     v = if (ct > 0f) v + (sCurve - v) * (ct * 0.85f) else v + (0.5f - v) * (-ct * 0.42f)
                 }
-                toneLut[i] = if (i > 0) max(toneLut[i - 1], v.coerceIn(0f, 1f)) else v.coerceIn(0f, 1f)
+                val safeV = if (v.isFinite()) v.coerceIn(0f, 1f) else lv
+                toneLut[i] = if (i > 0) max(toneLut[i - 1], safeV) else safeV
 
                 val blackAnchor = smoothstep(0.0f, 0.085f, lv)
                 val whiteAnchor = 1f - smoothstep(0.90f, 1.0f, lv)
@@ -883,14 +887,20 @@ object PostDarkroomAdjuster {
                 }
 
                 if (doCurve) {
-                    if (lumaCurveLut != null) {
-                        r = lumaCurveLut[(r * 255f + 0.5f).toInt().coerceIn(0, 255)]
-                        g = lumaCurveLut[(g * 255f + 0.5f).toInt().coerceIn(0, 255)]
-                        b = lumaCurveLut[(b * 255f + 0.5f).toInt().coerceIn(0, 255)]
+                    fun sampleCurve(lut: FloatArray, vIn: Float): Float {
+                        val f = (vIn.coerceIn(0f, 1f)) * 255f
+                        val i0 = f.toInt().coerceIn(0, 255)
+                        val i1 = (i0 + 1).coerceAtMost(255)
+                        return lut[i0] + (lut[i1] - lut[i0]) * (f - i0)
                     }
-                    if (redCurveLut != null) r = redCurveLut[(r * 255f + 0.5f).toInt().coerceIn(0, 255)]
-                    if (greenCurveLut != null) g = greenCurveLut[(g * 255f + 0.5f).toInt().coerceIn(0, 255)]
-                    if (blueCurveLut != null) b = blueCurveLut[(b * 255f + 0.5f).toInt().coerceIn(0, 255)]
+                    if (lumaCurveLut != null) {
+                        r = sampleCurve(lumaCurveLut, r)
+                        g = sampleCurve(lumaCurveLut, g)
+                        b = sampleCurve(lumaCurveLut, b)
+                    }
+                    if (redCurveLut != null) r = sampleCurve(redCurveLut, r)
+                    if (greenCurveLut != null) g = sampleCurve(greenCurveLut, g)
+                    if (blueCurveLut != null) b = sampleCurve(blueCurveLut, b)
                 }
 
                 if (doCB) {
@@ -944,7 +954,8 @@ object PostDarkroomAdjuster {
                     val maxD = max(r, max(g, b))
                     val minD = min(r, min(g, b))
                     val satD = if (maxD > 0.005f) (maxD - minD) / maxD else 0f
-                    if (satD >= 0.08f) {
+                    val satGate = smoothstep(0.04f, 0.16f, satD)
+                    if (satGate > 0.001f) {
                         val skinProtD = if (r > g && g > b && (r - b) > 0.04f) {
                             val ratio = ((g - b) / (r - b)).coerceIn(0f, 1f)
                             (1f - abs(ratio - 0.42f) * 2.1f).coerceIn(0f, 1f)
@@ -952,8 +963,8 @@ object PostDarkroomAdjuster {
                         val lumaD = 0.2126f * r + 0.7152f * g + 0.0722f * b
                         val lumaGate = (4f * lumaD * (1f - lumaD)).coerceIn(0f, 1f)
                         val effSat = satD.pow(1.45f)
-                        val darken = 1f - densityVal * 0.28f * effSat * (1f - 0.80f * skinProtD) * (0.35f + 0.65f * lumaGate)
-                        val satBoost = 1f + densityVal * 0.22f * (1f - 0.65f * skinProtD) * (1f - 0.40f * satD)
+                        val darken = 1f - densityVal * satGate * 0.28f * effSat * (1f - 0.80f * skinProtD) * (0.35f + 0.65f * lumaGate)
+                        val satBoost = 1f + densityVal * satGate * 0.22f * (1f - 0.65f * skinProtD) * (1f - 0.40f * satD)
                         r = ((lumaD + (r - lumaD) * satBoost) * darken).coerceIn(0f, 1f)
                         g = ((lumaD + (g - lumaD) * satBoost) * darken).coerceIn(0f, 1f)
                         b = ((lumaD + (b - lumaD) * satBoost) * darken).coerceIn(0f, 1f)
@@ -1063,8 +1074,8 @@ object PostDarkroomAdjuster {
                 dh = (h * sc).toInt().coerceIn(16, min(h, maxLow))
                 val darkSmall = FloatArray(dw * dh)
                 val tmp = FloatArray(3)
-                // Filtered bilinear downscale eliminates 36.4MP film-grain aliasing vs 1600px preview!
-                val tinyDh = Bitmap.createScaledBitmap(source, dw, dh, true)
+                // Iterative 2x pyramid downscale guarantees 36.4MP export & 1600px preview share identical Dehaze guide field!
+                val tinyDh = downscalePyramid(source, dw, dh)
                 val tinyPx = IntArray(dw * dh)
                 tinyDh.getPixels(tinyPx, 0, dw, 0, 0, dw, dh)
                 if (tinyDh !== source) tinyDh.recycle()
@@ -1078,15 +1089,18 @@ object PostDarkroomAdjuster {
                     val dc = min(pr, min(pg, pb))
                     darkSmall[i] = dc
                     val luma = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb
-                    // Robust bright-veil average instead of single-pixel max (100% invariant between 1600px and 36.4MP!)
                     if (dc > 0.55f && luma > 0.68f) {
                         sumAtmR += pr; sumAtmG += pg; sumAtmB += pb; atmCount++
                     }
                 }
-                if (atmCount >= 8) {
-                    atmR = (sumAtmR / atmCount).coerceIn(0.78f, 0.98f)
-                    atmG = (sumAtmG / atmCount).coerceIn(0.78f, 0.98f)
-                    atmB = (sumAtmB / atmCount).coerceIn(0.78f, 0.98f)
+                if (atmCount > 0) {
+                    val wAtm = (atmCount / 16f).coerceIn(0f, 1f)
+                    val estR = (sumAtmR / atmCount).coerceIn(0.78f, 0.98f)
+                    val estG = (sumAtmG / atmCount).coerceIn(0.78f, 0.98f)
+                    val estB = (sumAtmB / atmCount).coerceIn(0.78f, 0.98f)
+                    atmR = atmR * (1f - wAtm) + estR * wAtm
+                    atmG = atmG * (1f - wAtm) + estG * wAtm
+                    atmB = atmB * (1f - wAtm) + estB * wAtm
                 }
                 smoothDark = separableBoxBlurFloat(darkSmall, dw, dh, radius = 3, passes = 2)
             }
@@ -1114,7 +1128,9 @@ object PostDarkroomAdjuster {
                     val wx = fx - sx0; val wy = fy - sy0
                     val d00 = smoothDarkSnap[sy0 * dwSnap + sx0]; val d10 = smoothDarkSnap[sy0 * dwSnap + sx1]
                     val d01 = smoothDarkSnap[sy1 * dwSnap + sx0]; val d11 = smoothDarkSnap[sy1 * dwSnap + sx1]
-                    val veil = (d00 * (1f - wx) + d10 * wx) * (1f - wy) + (d01 * (1f - wx) + d11 * wx) * wy
+                    val rawVeil = (d00 * (1f - wx) + d10 * wx) * (1f - wy) + (d01 * (1f - wx) + d11 * wx) * wy
+                    // Cap veil against local pixel dark channel to prevent dark halo crushing on silhouettes
+                    val veil = min(rawVeil, min(r, min(g, b)) + 0.15f)
                     // Highlight protection: keeps sunlit white shirts & bright clouds clean white instead of turning gray!
                     val hiProtect = 1f - 0.78f * smoothstep(0.68f, 0.96f, lumaDh)
                     val t = (1f - dehazeVal * hiProtect * 0.65f * veil).coerceIn(0.38f, 1f)
@@ -1144,8 +1160,8 @@ object PostDarkroomAdjuster {
                 lh = (h * sc).toInt().coerceIn(24, min(h, maxLow))
                 val small = FloatArray(lw * lh)
                 val tmp = FloatArray(3)
-                // Filtered bilinear downscale eliminates 36.4MP grain aliasing in Clarity guide field!
-                val tinyCl = Bitmap.createScaledBitmap(source, lw, lh, true)
+                // Iterative 2x pyramid downscale eliminates 36.4MP aliasing in Clarity guide field!
+                val tinyCl = downscalePyramid(source, lw, lh)
                 val tinyPx = IntArray(lw * lh)
                 tinyCl.getPixels(tinyPx, 0, lw, 0, 0, lw, lh)
                 if (tinyCl !== source) tinyCl.recycle()
@@ -1169,13 +1185,14 @@ object PostDarkroomAdjuster {
             val lowLumaSnap: FloatArray? = lowLuma
             val lwSnap = lw
 
-            // Resolution-consistent sharpen sampling step (1px @ 1600px preview -> 2-3px @ 36.4MP export for WYSIWYG!)
-            val sharpStep = if (doSharpen) (max(w, h) / 1600).coerceIn(1, 3) else 1
+            // True dense separable box-blur sharpen radius scaled proportionally across 1600/2400/2800/36.4MP!
+            val sharpR = if (doSharpen) ((max(w, h) + 800) / 1600).coerceIn(1, 4) else 0
             val stripCoreRows = 256.coerceAtMost(h.coerceAtLeast(1))
-            val haloPad = if (doSharpen) sharpStep else 0
+            val haloPad = sharpR
             val maxBufRows = (stripCoreRows + haloPad * 2).coerceAtMost(h)
             val stripPixels = IntArray(w * maxBufRows)
             val stripLuma = if (doClarity || doSharpen) FloatArray(w * maxBufRows) else null
+            val stripHBlur = if (doSharpen) FloatArray(w * maxBufRows) else null
 
             val lwM1 = (lw - 1).coerceAtLeast(1)
             val lhM1 = (lh - 1).coerceAtLeast(1)
@@ -1231,20 +1248,39 @@ object PostDarkroomAdjuster {
                     runStageA(0, bufH)
                 }
 
-                // Pass B: Clarity + 3x3 Sharpen + Optical Vignette strictly on core rows [localCoreStart, localCoreEnd)
+                // Horizontal dense box-blur pre-pass for ring-free proportional sharpening
+                if (doSharpen && stripLuma != null && stripHBlur != null) {
+                    val invSpan = 1f / (2 * sharpR + 1)
+                    for (ly in 0 until bufH) {
+                        val row = ly * w
+                        var sum = 0f
+                        for (kx in -sharpR..sharpR) {
+                            sum += stripLuma[row + kx.coerceIn(0, w - 1)]
+                        }
+                        stripHBlur[row] = sum * invSpan
+                        for (x in 1 until w) {
+                            sum += stripLuma[row + (x + sharpR).coerceAtMost(w - 1)] -
+                                stripLuma[row + (x - sharpR - 1).coerceAtLeast(0)]
+                            stripHBlur[row + x] = sum * invSpan
+                        }
+                    }
+                }
+
+                // Pass B: Clarity + Proportional Unsharp Mask + Optical Vignette strictly on core rows [localCoreStart, localCoreEnd)
                 if (doClarity || doSharpen || doVignette) {
                     fun runStageB(ly0: Int, ly1: Int) {
                         for (ly in ly0 until ly1) {
                             val gy = hy0 + ly
                             val row = ly * w
-                            val rowUp = (ly - sharpStep).coerceAtLeast(0) * w
-                            val rowDn = (ly + sharpStep).coerceAtMost(bufH - 1) * w
                             val fy = if (doClarity) (gy.toFloat() / (h - 1).coerceAtLeast(1)) * lhM1 else 0f
                             val sy0 = fy.toInt().coerceIn(0, lhM1)
                             val sy1 = (sy0 + 1).coerceAtMost(lhM1)
                             val wy = fy - sy0
                             val dy = (gy - halfH) / halfH
                             val dy2 = dy * dy
+                            val vStart = (ly - sharpR).coerceAtLeast(0)
+                            val vEnd = (ly + sharpR).coerceAtMost(bufH - 1)
+                            val invVCount = 1f / (vEnd - vStart + 1)
 
                             for (x in 0 until w) {
                                 val idx = row + x
@@ -1269,39 +1305,32 @@ object PostDarkroomAdjuster {
                                         val midWeight = (4f * lCenter * (1f - lCenter)).coerceIn(0f, 1f)
                                         deltaL += (lCenter - blurL) * clarifyGain * midWeight
                                     }
-                                    if (doSharpen) {
-                                        val xm = (x - sharpStep).coerceAtLeast(0)
-                                        val xp = (x + sharpStep).coerceAtMost(w - 1)
-                                        val localAvg = (
-                                            lCenter * 4f +
-                                                (stripLuma[row + xm] + stripLuma[row + xp] + stripLuma[rowUp + x] + stripLuma[rowDn + x]) * 2f +
-                                                (stripLuma[rowUp + xm] + stripLuma[rowUp + xp] + stripLuma[rowDn + xm] + stripLuma[rowDn + xp])
-                                            ) * 0.0625f
+                                    if (doSharpen && stripHBlur != null) {
+                                        var vSum = 0f
+                                        for (ky in vStart..vEnd) vSum += stripHBlur[ky * w + x]
+                                        val localAvg = vSum * invVCount
                                         val hp = lCenter - localAvg
-                                        if (abs(hp) > 0.007f) deltaL += hp * sharpGain
+                                        val hpSoft = if (hp > 0.007f) hp - 0.007f else if (hp < -0.007f) hp + 0.007f else 0f
+                                        if (hpSoft != 0f) deltaL += hpSoft * sharpGain
                                     }
                                     if (abs(deltaL) > 0.0005f) {
                                         val lNew = (lCenter + deltaL).coerceIn(0f, 1f)
-                                        if (lCenter > 0.004f) {
-                                            val ratio = (lNew / lCenter).coerceIn(0.45f, 1.85f)
-                                            var nr = r * ratio
-                                            var ng = g * ratio
-                                            var nb = b * ratio
-                                            val maxS = max(nr, max(ng, nb))
-                                            if (maxS > 1f) {
-                                                val blend = ((1f - lNew) / (maxS - lNew).coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
-                                                nr = lNew + (nr - lNew) * blend
-                                                ng = lNew + (ng - lNew) * blend
-                                                nb = lNew + (nb - lNew) * blend
-                                            }
-                                            r = nr.coerceIn(0f, 1f)
-                                            g = ng.coerceIn(0f, 1f)
-                                            b = nb.coerceIn(0f, 1f)
-                                        } else {
-                                            r = (r + deltaL).coerceIn(0f, 1f)
-                                            g = (g + deltaL).coerceIn(0f, 1f)
-                                            b = (b + deltaL).coerceIn(0f, 1f)
+                                        val wMul = smoothstep(0.01f, 0.08f, lCenter)
+                                        val invW = 1f - wMul
+                                        val ratio = (lNew / lCenter.coerceAtLeast(0.01f)).coerceIn(0.45f, 1.85f)
+                                        var nr = (r + deltaL) * invW + (r * ratio) * wMul
+                                        var ng = (g + deltaL) * invW + (g * ratio) * wMul
+                                        var nb = (b + deltaL) * invW + (b * ratio) * wMul
+                                        val maxS = max(nr, max(ng, nb))
+                                        if (maxS > 1f) {
+                                            val blend = ((1f - lNew) / (maxS - lNew).coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
+                                            nr = lNew + (nr - lNew) * blend
+                                            ng = lNew + (ng - lNew) * blend
+                                            nb = lNew + (nb - lNew) * blend
                                         }
+                                        r = nr.coerceIn(0f, 1f)
+                                        g = ng.coerceIn(0f, 1f)
+                                        b = nb.coerceIn(0f, 1f)
                                         changed = true
                                     }
                                 }
@@ -1356,7 +1385,7 @@ object PostDarkroomAdjuster {
             }
             outBitmap
         } else {
-            source.copy(Bitmap.Config.ARGB_8888, true)
+            source.copy(Bitmap.Config.ARGB_8888, true) ?: return@withContext source
         }
 
         if (showVintageDate) {
@@ -1395,6 +1424,22 @@ object PostDarkroomAdjuster {
             y0 += curH
         }
         out
+    }
+
+    private fun downscalePyramid(source: Bitmap, dstW: Int, dstH: Int): Bitmap {
+        var cur = source
+        while (cur.width > dstW * 2 || cur.height > dstH * 2) {
+            val nextW = (cur.width / 2).coerceAtLeast(dstW)
+            val nextH = (cur.height / 2).coerceAtLeast(dstH)
+            if (nextW == cur.width && nextH == cur.height) break
+            val next = Bitmap.createScaledBitmap(cur, nextW, nextH, true)
+            if (cur !== source) cur.recycle()
+            cur = next
+        }
+        if (cur.width == dstW && cur.height == dstH) return cur
+        val finalBmp = Bitmap.createScaledBitmap(cur, dstW, dstH, true)
+        if (cur !== source && finalBmp !== cur) cur.recycle()
+        return finalBmp
     }
 
     private fun separableBoxBlurFloat(src: FloatArray, w: Int, h: Int, radius: Int, passes: Int): FloatArray {

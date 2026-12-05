@@ -56,6 +56,7 @@ object CubeLutEngine {
     )
 
     private val lutMemoryCache = HashMap<String, CubeLut3D>()
+    private val WS_REGEX = Regex("\\s+")
 
     private fun lutDir(context: Context): File =
         File(context.filesDir, "custom_luts").apply { mkdirs() }
@@ -289,17 +290,18 @@ object CubeLutEngine {
                     if (t.isNotBlank()) title = t
                 }
                 upper.startsWith("LUT_3D_SIZE") -> {
-                    val n = line.split(Regex("\\s+")).getOrNull(1)?.toIntOrNull()
+                    val n = line.split(WS_REGEX).getOrNull(1)?.toIntOrNull()
                         ?: error("无效的 LUT_3D_SIZE")
-                    if (n < 2 || n > 66) error("不支持的 3D LUT 尺寸: $n（支持 2~65）")
+                    if (n < 2 || n > 65) error("不支持的 3D LUT 尺寸: $n（支持 2~65）")
                     size = n
                     table = FloatArray(n * n * n * 3)
+                    cursor = 0
                 }
                 upper.startsWith("LUT_1D_SIZE") -> {
                     error("暂不支持 1D LUT，请导入标准 3D .cube 文件（含 LUT_3D_SIZE）")
                 }
                 upper.startsWith("DOMAIN_MIN") -> {
-                    val p = line.split(Regex("\\s+"))
+                    val p = line.split(WS_REGEX)
                     if (p.size >= 4) {
                         domainMin[0] = p[1].toFloatOrNull() ?: 0f
                         domainMin[1] = p[2].toFloatOrNull() ?: 0f
@@ -307,7 +309,7 @@ object CubeLutEngine {
                     }
                 }
                 upper.startsWith("DOMAIN_MAX") -> {
-                    val p = line.split(Regex("\\s+"))
+                    val p = line.split(WS_REGEX)
                     if (p.size >= 4) {
                         domainMax[0] = p[1].toFloatOrNull() ?: 1f
                         domainMax[1] = p[2].toFloatOrNull() ?: 1f
@@ -317,7 +319,7 @@ object CubeLutEngine {
                 else -> {
                     val arr = table ?: return@forEachLine
                     if (cursor + 2 >= arr.size) return@forEachLine
-                    val parts = line.split(Regex("\\s+"))
+                    val parts = line.split(WS_REGEX)
                     if (parts.size >= 3) {
                         val r = parts[0].toFloatOrNull()
                         val g = parts[1].toFloatOrNull()
@@ -360,7 +362,7 @@ object CubeLutEngine {
                 val g0 = gi * inv
                 for (ri in 0 until n) {
                     val r0 = ri * inv
-                    val luma = 0.299f * r0 + 0.587f * g0 + 0.114f * b0
+                    val luma = 0.2126f * r0 + 0.7152f * g0 + 0.0722f * b0
 
                     var r = r0
                     var g = g0
@@ -372,23 +374,25 @@ object CubeLutEngine {
                             r = sCurve(r0, 0.34f)
                             g = sCurve(g0, 0.32f)
                             b = sCurve(b0, 0.38f)
+                            val lumaPost = 0.2126f * r + 0.7152f * g + 0.0722f * b
                             val sat = 1.22f
-                            r = luma + (r - luma) * sat
-                            g = luma + (g - luma) * (sat + 0.08f)
-                            b = luma + (b - luma) * (sat + 0.05f)
+                            r = lumaPost + (r - lumaPost) * sat
+                            g = lumaPost + (g - lumaPost) * (sat + 0.08f)
+                            b = lumaPost + (b - lumaPost) * (sat + 0.05f)
                             // Deepen blue shadows slightly
-                            b += (1f - luma) * 0.03f
-                            r -= (1f - luma) * 0.015f
+                            b += (1f - lumaPost) * 0.03f
+                            r -= (1f - lumaPost) * 0.015f
                         }
                         ID_CLASSIC_CHROME -> {
                             // Documentary Classic Chrome: lifted matte blacks, muted reds/blues, warm ivory highlights
                             r = sCurve(r0, 0.28f) * 0.96f + 0.025f
                             g = sCurve(g0, 0.28f) * 0.96f + 0.022f
                             b = sCurve(b0, 0.30f) * 0.94f + 0.028f
+                            val lumaPost = 0.2126f * r + 0.7152f * g + 0.0722f * b
                             val sat = 0.78f
-                            r = luma + (r - luma) * sat + luma * 0.025f
-                            g = luma + (g - luma) * sat + luma * 0.012f
-                            b = luma + (b - luma) * (sat + 0.06f) - luma * 0.02f
+                            r = lumaPost + (r - lumaPost) * sat + lumaPost * 0.025f
+                            g = lumaPost + (g - lumaPost) * sat + lumaPost * 0.012f
+                            b = lumaPost + (b - lumaPost) * (sat + 0.06f) - lumaPost * 0.02f
                         }
                         ID_KODAK_GOLD -> {
                             // Kodak Gold 200: warm amber midtones, gently faded dark teal blacks

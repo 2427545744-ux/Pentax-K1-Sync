@@ -3,5 +3,5 @@
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">192.168.0.1</domain>
     </domain-config>
-    <base-config cleartextTrafficPermitted="true" />
+    <base-config cleartextTrafficPermitted="false" />
 </network-security-config>

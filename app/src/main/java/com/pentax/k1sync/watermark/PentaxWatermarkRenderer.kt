@@ -69,8 +69,10 @@ object PentaxWatermarkRenderer {
                 textSize = (paint.textSize * (maxWidth / measured)).coerceAtLeast(paint.textSize * 0.58f)
             }
             var finalStr = text
-            while (finalStr.length > 3 && scaledPaint.measureText("$finalStr…") > maxWidth) {
-                finalStr = finalStr.dropLast(1)
+            if (scaledPaint.measureText(finalStr) > maxWidth) {
+                while (finalStr.length > 3 && scaledPaint.measureText("$finalStr…") > maxWidth) {
+                    finalStr = finalStr.dropLast(1)
+                }
             }
             val display = if (finalStr.length < text.length) "$finalStr…" else finalStr
             canvas.drawText(display, x, y, scaledPaint)
@@ -213,7 +215,7 @@ object PentaxWatermarkRenderer {
                 textSize = shortEdge * 0.024f
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                 textAlign = Paint.Align.CENTER
-                setShadowLayer((shortEdge * 0.008f).coerceAtMost(24f), 0f, (shortEdge * 0.003f).coerceAtMost(12f), Color.argb(180, 0, 0, 0))
+                setShadowLayer((shortEdge * 0.008f).coerceAtMost(64f), 0f, (shortEdge * 0.003f).coerceAtMost(24f), Color.argb(180, 0, 0, 0))
             }
             canvas.drawText("${cfg.cameraTitle}  ·  ${cfg.signature}", w / 2f, h - shortEdge * 0.028f, ovPaint)
         }
@@ -306,10 +308,14 @@ object PentaxWatermarkRenderer {
         val blurThumbW = 240
         val blurThumbH = (blurThumbW * (outH.toFloat() / outW)).roundToInt().coerceIn(120, 420)
         val tiny = Bitmap.createScaledBitmap(src, blurThumbW, blurThumbH, true)
-        val blurred = FastStackBlur.blur(tiny, radius = 26)
-        tiny.recycle()
-        canvas.drawBitmap(blurred, null, Rect(0, 0, outW, outH), Paint(Paint.FILTER_BITMAP_FLAG))
-        blurred.recycle()
+        var blurred: Bitmap? = null
+        try {
+            blurred = FastStackBlur.blur(tiny, radius = 26)
+            canvas.drawBitmap(blurred, null, Rect(0, 0, outW, outH), Paint(Paint.FILTER_BITMAP_FLAG))
+        } finally {
+            if (blurred != null && blurred !== tiny && !blurred.isRecycled) blurred.recycle()
+            if (tiny !== src && !tiny.isRecycled) tiny.recycle()
+        }
 
         val scrim = Paint().apply {
             shader = LinearGradient(
@@ -324,7 +330,7 @@ object PentaxWatermarkRenderer {
         val cornerR = shortEdge * 0.025f
         val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(235, 10, 10, 12)
-            setShadowLayer((shortEdge * 0.038f).coerceAtMost(48f), 0f, (shortEdge * 0.016f).coerceAtMost(24f), Color.argb(195, 0, 0, 0))
+            setShadowLayer((shortEdge * 0.038f).coerceAtMost(200f), 0f, (shortEdge * 0.016f).coerceAtMost(96f), Color.argb(195, 0, 0, 0))
         }
         canvas.drawRoundRect(photoRect, cornerR, cornerR, shadowPaint)
 
@@ -344,7 +350,7 @@ object PentaxWatermarkRenderer {
             color = Color.argb(242, 255, 255, 255)
             textSize = padBottom * 0.22f
             letterSpacing = 0.06f
-            setShadowLayer((padBottom * 0.05f).coerceAtMost(32f), 0f, (padBottom * 0.02f).coerceAtMost(16f), Color.argb(150, 0, 0, 0))
+            setShadowLayer((padBottom * 0.05f).coerceAtMost(64f), 0f, (padBottom * 0.02f).coerceAtMost(32f), Color.argb(150, 0, 0, 0))
         }
         val gap = if (modelSuffix.isNotBlank()) padBottom * 0.13f else 0f
         val suffixW = if (modelSuffix.isNotBlank()) modelPaint.measureText(modelSuffix) else 0f
@@ -356,7 +362,7 @@ object PentaxWatermarkRenderer {
             canvas,
             RectF(startX, logoTop, startX + logoW, logoTop + logoH),
             brandColor,
-            shadowRadius = padBottom * 0.05f,
+            shadowRadius = (padBottom * 0.05f).coerceAtMost(64f),
             shadowColor = Color.argb(165, 0, 0, 0)
         )
         if (modelSuffix.isNotBlank()) {
@@ -376,7 +382,7 @@ object PentaxWatermarkRenderer {
             textSize = padBottom * 0.16f
             textAlign = Paint.Align.CENTER
             letterSpacing = 0.03f
-            setShadowLayer((padBottom * 0.04f).coerceAtMost(28f), 0f, (padBottom * 0.015f).coerceAtMost(14f), Color.argb(150, 0, 0, 0))
+            setShadowLayer((padBottom * 0.04f).coerceAtMost(56f), 0f, (padBottom * 0.015f).coerceAtMost(28f), Color.argb(150, 0, 0, 0))
         }
         val line2 = buildString {
             append(cfg.buildExifLine(uppercaseF = true))
@@ -554,7 +560,7 @@ object PentaxWatermarkRenderer {
         val h = src.height
         val shortEdge = min(w, h).toFloat()
 
-        val out = src.copy(Bitmap.Config.ARGB_8888, true)
+        val out = src.copy(Bitmap.Config.ARGB_8888, true) ?: return src
         val canvas = Canvas(out)
 
         val scrimH = shortEdge * 0.18f
@@ -579,7 +585,7 @@ object PentaxWatermarkRenderer {
             canvas,
             RectF(padX, logoBottom - logoH, padX + logoW, logoBottom),
             brandColor,
-            shadowRadius = shortEdge * 0.008f,
+            shadowRadius = (shortEdge * 0.008f).coerceAtMost(64f),
             shadowColor = Color.argb(185, 0, 0, 0)
         )
 
@@ -589,7 +595,7 @@ object PentaxWatermarkRenderer {
                 color = Color.WHITE
                 textSize = logoH * 1.15f
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                setShadowLayer((shortEdge * 0.008f).coerceAtMost(24f), 0f, (shortEdge * 0.003f).coerceAtMost(12f), Color.argb(180, 0, 0, 0))
+                setShadowLayer((shortEdge * 0.008f).coerceAtMost(64f), 0f, (shortEdge * 0.003f).coerceAtMost(24f), Color.argb(180, 0, 0, 0))
             }
             canvas.drawText(modelSuffix, padX + logoW + shortEdge * 0.015f, logoBottom, sufPaint)
         }
@@ -598,7 +604,7 @@ object PentaxWatermarkRenderer {
             val lensPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.argb(215, 235, 235, 240)
                 textSize = shortEdge * 0.020f
-                setShadowLayer((shortEdge * 0.006f).coerceAtMost(20f), 0f, (shortEdge * 0.002f).coerceAtMost(10f), Color.argb(180, 0, 0, 0))
+                setShadowLayer((shortEdge * 0.006f).coerceAtMost(48f), 0f, (shortEdge * 0.002f).coerceAtMost(20f), Color.argb(180, 0, 0, 0))
             }
             canvas.drawText(cfg.lensTitle, padX, h - padBottom, lensPaint)
         }
@@ -608,7 +614,7 @@ object PentaxWatermarkRenderer {
             textSize = shortEdge * 0.024f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             textAlign = Paint.Align.RIGHT
-            setShadowLayer((shortEdge * 0.008f).coerceAtMost(24f), 0f, (shortEdge * 0.003f).coerceAtMost(12f), Color.argb(180, 0, 0, 0))
+            setShadowLayer((shortEdge * 0.008f).coerceAtMost(64f), 0f, (shortEdge * 0.003f).coerceAtMost(24f), Color.argb(180, 0, 0, 0))
         }
         val exifLine = cfg.buildExifLine(uppercaseF = false)
         val subLine = buildSubInfoLine(cfg)
@@ -618,7 +624,7 @@ object PentaxWatermarkRenderer {
                 color = Color.argb(205, 225, 225, 230)
                 textSize = shortEdge * 0.019f
                 textAlign = Paint.Align.RIGHT
-                setShadowLayer((shortEdge * 0.006f).coerceAtMost(20f), 0f, (shortEdge * 0.002f).coerceAtMost(10f), Color.argb(180, 0, 0, 0))
+                setShadowLayer((shortEdge * 0.006f).coerceAtMost(48f), 0f, (shortEdge * 0.002f).coerceAtMost(20f), Color.argb(180, 0, 0, 0))
             }
             canvas.drawText(subLine, w - padX, h - padBottom, subPaint)
         } else {

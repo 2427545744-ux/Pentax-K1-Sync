@@ -257,14 +257,19 @@ fun SyncScreen(viewModel: MainViewModel) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier
-                            .weight(1.15f).height(42.dp).clip(RoundedCornerShape(11.dp)).background(PentaxGreen)
-                            .clickable { viewModel.smartConnectPentaxWifi() },
+                            .weight(1.15f).height(42.dp).clip(RoundedCornerShape(11.dp))
+                            .background(if (isConnecting) PentaxGreen.copy(alpha = 0.45f) else PentaxGreen)
+                            .clickable(enabled = !isConnecting) { viewModel.smartConnectPentaxWifi() },
                         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(Icons.Rounded.Wifi, null, tint = Color(0xFF04170B), modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            if (wifiPassword.trim().length >= 8) "直连 K-1 (保5G)" else "直连 K-1 热点",
+                            when {
+                                isConnecting -> "连接中..."
+                                wifiPassword.trim().length >= 8 -> "直连 K-1 (保5G)"
+                                else -> "直连 K-1 热点"
+                            },
                             color = Color(0xFF04170B), fontSize = 12.sp, fontWeight = FontWeight.Bold
                         )
                     }
@@ -272,10 +277,10 @@ fun SyncScreen(viewModel: MainViewModel) {
                         modifier = Modifier
                             .weight(0.85f).height(42.dp).clip(RoundedCornerShape(11.dp)).background(ObsidianBg)
                             .border(0.5.dp, HairlineBorder, RoundedCornerShape(11.dp))
-                            .clickable { viewModel.bindCurrentWifiAndConnect() },
+                            .clickable(enabled = !isConnecting) { viewModel.bindCurrentWifiAndConnect() },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("绑定当前 Wi-Fi", color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text("绑定当前 Wi-Fi", color = if (isConnecting) InkSecondary else InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                 }
 
@@ -416,37 +421,38 @@ fun SyncScreen(viewModel: MainViewModel) {
                 }
 
                 if (apiLogEnabled || apiLogs.isNotEmpty()) {
+                    val hasLogs = apiLogs.isNotEmpty()
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier
                                 .weight(1f).height(34.dp).clip(RoundedCornerShape(8.dp))
-                                .background(PentaxGreen.copy(alpha = 0.16f))
-                                .border(0.5.dp, PentaxGreen, RoundedCornerShape(8.dp))
-                                .clickable {
+                                .background(if (hasLogs) PentaxGreen.copy(alpha = 0.16f) else ObsidianBg)
+                                .border(0.5.dp, if (hasLogs) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
+                                .clickable(enabled = hasLogs) {
                                     clipboard.setText(AnnotatedString(viewModel.getApiLogTextForCopy()))
                                     viewModel.showToast("已复制 ${apiLogs.size} 条通信日志到剪贴板")
                                 },
                             horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Rounded.ContentCopy, null, tint = PentaxGreen, modifier = Modifier.size(13.dp))
+                            Icon(Icons.Rounded.ContentCopy, null, tint = if (hasLogs) PentaxGreen else InkSecondary, modifier = Modifier.size(13.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("复制全部日志", color = PentaxGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("复制全部日志", color = if (hasLogs) PentaxGreen else InkSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                         Box(
                             modifier = Modifier
                                 .height(34.dp).clip(RoundedCornerShape(8.dp)).background(ObsidianBg)
                                 .border(0.5.dp, HairlineBorder, RoundedCornerShape(8.dp))
-                                .clickable { expandApiLogs = !expandApiLogs }
+                                .clickable(enabled = hasLogs) { expandApiLogs = !expandApiLogs }
                                 .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(if (expandApiLogs) "收起" else "展开", color = InkPrimary, fontSize = 11.sp)
+                            Text(if (expandApiLogs) "收起" else "展开", color = if (hasLogs) InkPrimary else InkSecondary, fontSize = 11.sp)
                         }
                         Box(
                             modifier = Modifier
                                 .height(34.dp).clip(RoundedCornerShape(8.dp)).background(ObsidianBg)
                                 .border(0.5.dp, HairlineBorder, RoundedCornerShape(8.dp))
-                                .clickable { viewModel.clearApiLogs() }
+                                .clickable(enabled = hasLogs) { viewModel.clearApiLogs() }
                                 .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -553,7 +559,7 @@ fun SyncScreen(viewModel: MainViewModel) {
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (batteryIgnored) PentaxGreen.copy(alpha = 0.16f) else WarmAmber.copy(alpha = 0.20f))
                             .border(0.6.dp, if (batteryIgnored) PentaxGreen else WarmAmber, RoundedCornerShape(8.dp))
-                            .clickable {
+                            .clickable(enabled = !batteryIgnored) {
                                 try {
                                     val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                                         data = Uri.parse("package:${context.packageName}")
@@ -686,7 +692,7 @@ private fun TransferTaskItem(task: TransferTask, onRetry: () -> Unit) {
         if (task.status == TransferStatus.DOWNLOADING) {
             Spacer(Modifier.height(8.dp))
             LinearProgressIndicator(
-                progress = { task.progress }, color = PentaxGreen, trackColor = ObsidianBg,
+                progress = { task.progress.coerceIn(0f, 1f) }, color = PentaxGreen, trackColor = ObsidianBg,
                 modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape)
             )
             if (task.speedBytesPerSec in 1L..600_000L && task.bytesRead > 512_000L) {

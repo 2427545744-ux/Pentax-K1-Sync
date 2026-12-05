@@ -78,8 +78,10 @@ class WifiNetworkBinder(context: Context) {
     private val _statusMessage = MutableStateFlow("未绑定相机热点")
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
 
+    private val callbackLock = Any()
     private var activeWifiCallback: ConnectivityManager.NetworkCallback? = null
     private var activeCellularCallback: ConnectivityManager.NetworkCallback? = null
+    private var activeCellularNetwork: Network? = null
 
     fun getSocketFactory(): SocketFactory {
         return _boundNetwork.value?.socketFactory ?: SocketFactory.getDefault()
@@ -116,34 +118,63 @@ class WifiNetworkBinder(context: Context) {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 super.onAvailable(network)
+                synchronized(callbackLock) {
+                    if (activeCellularCallback !== this) return
+                    activeCellularNetwork = network
+                }
                 _cellularInternetAlive.value = true
                 updateDualNetStatus()
             }
 
             override fun onLost(network: Network) {
                 super.onLost(network)
-                _cellularInternetAlive.value = false
-                updateDualNetStatus()
+                val shouldClear = synchronized(callbackLock) {
+                    if (activeCellularCallback !== this) return
+                    if (activeCellularNetwork == null || activeCellularNetwork == network) {
+                        activeCellularNetwork = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldClear) {
+                    _cellularInternetAlive.value = false
+                    updateDualNetStatus()
+                }
             }
 
             override fun onUnavailable() {
                 super.onUnavailable()
+                synchronized(callbackLock) {
+                    if (activeCellularCallback !== this) return
+                    activeCellularNetwork = null
+                }
                 _cellularInternetAlive.value = false
             }
         }
 
-        activeCellularCallback = cb
+        synchronized(callbackLock) {
+            activeCellularCallback = cb
+        }
         try {
             connectivityManager.requestNetwork(cellReq, cb)
         } catch (_: Exception) {
+            synchronized(callbackLock) {
+                if (activeCellularCallback === cb) activeCellularCallback = null
+            }
         }
     }
 
     private fun stopCellularKeepAlive() {
-        activeCellularCallback?.let { cb ->
-            try { connectivityManager.unregisterNetworkCallback(cb) } catch (_: Exception) {}
+        val cb = synchronized(callbackLock) {
+            val prev = activeCellularCallback
+            activeCellularCallback = null
+            activeCellularNetwork = null
+            prev
         }
-        activeCellularCallback = null
+        cb?.let {
+            try { connectivityManager.unregisterNetworkCallback(it) } catch (_: Exception) {}
+        }
         _cellularInternetAlive.value = false
     }
 
@@ -165,17 +196,46 @@ class WifiNetworkBinder(context: Context) {
         releaseBinding(silent = true)
         _isLocalOnlyP2p.value = false
 
-        // First check if a Wi-Fi network is already active among allNetworks (instant, no wait!)
+        // First check if a physical Wi-Fi network (excluding VPN tunnels) is already active
         @Suppress("DEPRECATION")
         val existingWifi = try {
             connectivityManager.allNetworks.firstOrNull { net ->
                 val caps = connectivityManager.getNetworkCapabilities(net)
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             }
         } catch (_: Exception) { null }
 
         if (existingWifi != null) {
             _boundNetwork.value = existingWifi
+            val lossMonitor = object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    super.onLost(network)
+                    synchronized(callbackLock) {
+                        if (activeWifiCallback !== this) return
+                    }
+                    if (_boundNetwork.value == network) {
+                        _boundNetwork.value = null
+                        stopCellularKeepAlive()
+                        _statusMessage.value = "相机 Wi-Fi 连接已断开"
+                    }
+                }
+            }
+            val monitorReq = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            synchronized(callbackLock) {
+                activeWifiCallback = lossMonitor
+            }
+            try {
+                connectivityManager.registerNetworkCallback(monitorReq, lossMonitor)
+            } catch (_: Exception) {
+                synchronized(callbackLock) {
+                    if (activeWifiCallback === lossMonitor) activeWifiCallback = null
+                }
+            }
             startCellularKeepAlive()
             updateDualNetStatus()
             onBound(true)
@@ -184,6 +244,7 @@ class WifiNetworkBinder(context: Context) {
 
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
 
@@ -191,6 +252,9 @@ class WifiNetworkBinder(context: Context) {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 super.onAvailable(network)
+                synchronized(callbackLock) {
+                    if (activeWifiCallback !== this) return
+                }
                 _boundNetwork.value = network
                 startCellularKeepAlive()
                 updateDualNetStatus()
@@ -201,6 +265,9 @@ class WifiNetworkBinder(context: Context) {
 
             override fun onLost(network: Network) {
                 super.onLost(network)
+                synchronized(callbackLock) {
+                    if (activeWifiCallback !== this) return
+                }
                 if (_boundNetwork.value == network) {
                     _boundNetwork.value = null
                     stopCellularKeepAlive()
@@ -210,6 +277,9 @@ class WifiNetworkBinder(context: Context) {
 
             override fun onUnavailable() {
                 super.onUnavailable()
+                synchronized(callbackLock) {
+                    if (activeWifiCallback !== this) return
+                }
                 _statusMessage.value = "未检测到相机 Wi-Fi，请连入 PENTAX_xxxx"
                 if (delivered.compareAndSet(false, true)) {
                     onBound(false)
@@ -217,12 +287,19 @@ class WifiNetworkBinder(context: Context) {
             }
         }
 
-        activeWifiCallback = callback
+        synchronized(callbackLock) {
+            activeWifiCallback = callback
+        }
         try {
             connectivityManager.requestNetwork(request, callback, 8000)
         } catch (e: Exception) {
+            synchronized(callbackLock) {
+                if (activeWifiCallback === callback) activeWifiCallback = null
+            }
             _statusMessage.value = "Wi-Fi 绑定异常: ${e.localizedMessage}"
-            onBound(false)
+            if (delivered.compareAndSet(false, true)) {
+                onBound(false)
+            }
         }
     }
 
@@ -244,26 +321,23 @@ class WifiNetworkBinder(context: Context) {
             bindToCurrentWifi(onResult)
             return
         }
+        if (cleanPass.length > 63 || !cleanPass.all { it.code in 0x20..0x7E }) {
+            _statusMessage.value = "K-1 密码需为 8~63 位可见 ASCII 字符，尝试绑定当前 Wi-Fi..."
+            bindToCurrentWifi(onResult)
+            return
+        }
 
         releaseBinding(silent = true)
         _isLocalOnlyP2p.value = true
         _statusMessage.value = "正在搜索 PENTAX_xxxx 热点（双网并发模式）..."
 
-        val specifier = WifiNetworkSpecifier.Builder()
-            .setSsidPattern(PatternMatcher("PENTAX_", PatternMatcher.PATTERN_PREFIX))
-            .setWpa2Passphrase(cleanPass)
-            .build()
-
-        val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .setNetworkSpecifier(specifier)
-            .build()
-
         val delivered = AtomicBoolean(false)
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 super.onAvailable(network)
+                synchronized(callbackLock) {
+                    if (activeWifiCallback !== this) return
+                }
                 // Do NOT call bindProcessToNetwork: socketFactory routes 192.168.0.1 exclusively
                 // over this local-only Wi-Fi while the phone keeps full 4G/5G internet!
                 _boundNetwork.value = network
@@ -276,6 +350,9 @@ class WifiNetworkBinder(context: Context) {
 
             override fun onUnavailable() {
                 super.onUnavailable()
+                synchronized(callbackLock) {
+                    if (activeWifiCallback !== this) return
+                }
                 _isLocalOnlyP2p.value = false
                 _statusMessage.value = "直连未完成（请核对 K-1 密码或在系统设置忘记旧热点），尝试绑定当前 Wi-Fi"
                 if (delivered.compareAndSet(false, true)) {
@@ -285,6 +362,9 @@ class WifiNetworkBinder(context: Context) {
 
             override fun onLost(network: Network) {
                 super.onLost(network)
+                synchronized(callbackLock) {
+                    if (activeWifiCallback !== this) return
+                }
                 if (_boundNetwork.value == network) {
                     _boundNetwork.value = null
                     _isLocalOnlyP2p.value = false
@@ -294,12 +374,30 @@ class WifiNetworkBinder(context: Context) {
             }
         }
 
-        activeWifiCallback = callback
         try {
+            val specifier = WifiNetworkSpecifier.Builder()
+                .setSsidPattern(PatternMatcher("PENTAX_", PatternMatcher.PATTERN_PREFIX))
+                .setWpa2Passphrase(cleanPass)
+                .build()
+
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(specifier)
+                .build()
+
+            synchronized(callbackLock) {
+                activeWifiCallback = callback
+            }
             connectivityManager.requestNetwork(request, callback)
         } catch (e: Exception) {
+            synchronized(callbackLock) {
+                if (activeWifiCallback === callback) activeWifiCallback = null
+            }
             _isLocalOnlyP2p.value = false
-            bindToCurrentWifi(onResult)
+            if (delivered.compareAndSet(false, true)) {
+                bindToCurrentWifi(onResult)
+            }
         }
     }
 
@@ -366,7 +464,8 @@ class WifiNetworkBinder(context: Context) {
             } catch (_: Exception) {
             }
             if (pauseCellularKeepAlive) {
-                if (activeCellularCallback != null) {
+                val hadCell = synchronized(callbackLock) { activeCellularCallback != null }
+                if (hadCell) {
                     cellularPausedForTransfer = true
                     stopCellularKeepAlive()
                 }
@@ -409,15 +508,19 @@ class WifiNetworkBinder(context: Context) {
     }
 
     fun releaseBinding(silent: Boolean = false) {
-        releaseTransferBoost()
-        activeWifiCallback?.let { cb ->
-            try { connectivityManager.unregisterNetworkCallback(cb) } catch (_: Exception) {}
-        }
-        activeWifiCallback = null
-        stopCellularKeepAlive()
-        try { connectivityManager.bindProcessToNetwork(null) } catch (_: Exception) {}
         _boundNetwork.value = null
         _isLocalOnlyP2p.value = false
+        releaseTransferBoost()
+        val cb = synchronized(callbackLock) {
+            val prev = activeWifiCallback
+            activeWifiCallback = null
+            prev
+        }
+        cb?.let {
+            try { connectivityManager.unregisterNetworkCallback(it) } catch (_: Exception) {}
+        }
+        stopCellularKeepAlive()
+        try { connectivityManager.bindProcessToNetwork(null) } catch (_: Exception) {}
         _linkTelemetry.value = null
         if (!silent) {
             _statusMessage.value = "已释放相机热点路由 · 移动网络已恢复"

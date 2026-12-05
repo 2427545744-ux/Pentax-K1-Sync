@@ -55,7 +55,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -108,21 +107,12 @@ fun GalleryScreen(viewModel: MainViewModel) {
     val isGeneratingCollage by viewModel.isGeneratingCollage.collectAsState()
     val tetherEnabled by viewModel.tetherEnabled.collectAsState()
     val wmState by viewModel.watermarkState.collectAsState()
+    val hasActiveTransfer by viewModel.hasActiveTransfer.collectAsState()
 
     BackHandler(enabled = selectedIds.isNotEmpty()) { viewModel.clearSelection() }
 
     val groupedPhotos = remember(photos) { photos.groupBy { it.dateGroup } }
-    val dateAnchorIndices = remember(groupedPhotos) {
-        val map = linkedMapOf<String, Int>()
-        var idx = 0
-        groupedPhotos.forEach { (date, list) ->
-            map[date] = idx
-            idx += 1 + list.size
-        }
-        map
-    }
     val gridState = rememberLazyGridState()
-    val coroutineScope = rememberCoroutineScope()
 
     Box(
         modifier = Modifier
@@ -395,7 +385,8 @@ fun GalleryScreen(viewModel: MainViewModel) {
                         items(itemsInGroup, key = { it.uniqueId }) { photo ->
                             GalleryGridTile(
                                 photo = photo,
-                                bitmap = thumbnails[photo.uniqueId],
+                                bitmap = thumbnails[photo.uniqueId]?.takeIf { !it.isRecycled },
+                                hasActiveTransfer = hasActiveTransfer,
                                 showSlotBadge = activeSlot == GallerySlotFilter.ALL,
                                 isSelected = selectedIds.contains(photo.uniqueId),
                                 inSelectionMode = selectedIds.isNotEmpty(),
@@ -571,6 +562,7 @@ fun GalleryScreen(viewModel: MainViewModel) {
 private fun GalleryGridTile(
     photo: CameraPhoto,
     bitmap: android.graphics.Bitmap?,
+    hasActiveTransfer: Boolean,
     showSlotBadge: Boolean,
     isSelected: Boolean,
     inSelectionMode: Boolean,
@@ -578,8 +570,8 @@ private fun GalleryGridTile(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
-    LaunchedEffect(photo.uniqueId) {
-        if (bitmap == null) onRequestThumb()
+    LaunchedEffect(photo.uniqueId, hasActiveTransfer) {
+        if (bitmap == null && !hasActiveTransfer) onRequestThumb()
     }
 
     Box(
@@ -588,9 +580,10 @@ private fun GalleryGridTile(
             .background(MatteCard)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
-        if (bitmap != null) {
+        val safeBmp = bitmap?.takeIf { !it.isRecycled }
+        if (safeBmp != null) {
             Image(
-                bitmap = bitmap.asImageBitmap(),
+                bitmap = safeBmp.asImageBitmap(),
                 contentDescription = photo.file,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

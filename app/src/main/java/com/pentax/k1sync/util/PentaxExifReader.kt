@@ -4,6 +4,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.pentax.k1sync.model.PhotoExif
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 
 object PentaxExifReader {
 
@@ -27,14 +28,18 @@ object PentaxExifReader {
             iso = (exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)
                 ?: exif.getAttribute("ISOSpeedRatings")
                 ?: "").trim()
-            dt = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+            dt = (exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME))
                 ?.trim()
                 ?.replaceFirst(":", ".")
                 ?.replaceFirst(":", ".")
                 .orEmpty()
             lens = exif.getAttribute(ExifInterface.TAG_LENS_MODEL)?.trim().orEmpty()
-            width = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
-            height = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+            width = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0).takeIf { it > 0 }
+                ?: exif.getAttributeInt(ExifInterface.TAG_PIXEL_X_DIMENSION, 0)
+            height = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0).takeIf { it > 0 }
+                ?: exif.getAttributeInt(ExifInterface.TAG_PIXEL_Y_DIMENSION, 0)
         } catch (_: Exception) {
         }
 
@@ -80,61 +85,57 @@ object PentaxExifReader {
         return try {
             val scanLimit = minOf(bytes.size - 24, 131_072)
             if (scanLimit <= 0) return null
-            var aocPos = -1
-            for (i in 0 until scanLimit) {
-                if (bytes[i] == 'A'.code.toByte() &&
-                    bytes[i + 1] == 'O'.code.toByte() &&
-                    bytes[i + 2] == 'C'.code.toByte() &&
-                    bytes[i + 3] == 0.toByte()
-                ) {
-                    aocPos = i
-                    break
+            for (aocPos in 0 until scanLimit) {
+                if (bytes[aocPos] != 'A'.code.toByte() ||
+                    bytes[aocPos + 1] != 'O'.code.toByte() ||
+                    bytes[aocPos + 2] != 'C'.code.toByte() ||
+                    bytes[aocPos + 3] != 0.toByte()
+                ) continue
+
+                val bo0 = bytes[aocPos + 4].toInt() and 0xFF
+                val bo1 = bytes[aocPos + 5].toInt() and 0xFF
+                val bigEndian = when {
+                    bo0 == 'M'.code && bo1 == 'M'.code -> true
+                    bo0 == 'I'.code && bo1 == 'I'.code -> false
+                    else -> continue
                 }
-            }
-            if (aocPos < 0) return null
 
-            val bo0 = bytes[aocPos + 4].toInt() and 0xFF
-            val bo1 = bytes[aocPos + 5].toInt() and 0xFF
-            val bigEndian = when {
-                bo0 == 'M'.code && bo1 == 'M'.code -> true
-                bo0 == 'I'.code && bo1 == 'I'.code -> false
-                else -> true
-            }
-
-            fun readU16(offset: Int): Int {
-                if (offset + 1 >= bytes.size) return 0
-                val b0 = bytes[offset].toInt() and 0xFF
-                val b1 = bytes[offset + 1].toInt() and 0xFF
-                return if (bigEndian) (b0 shl 8) or b1 else (b1 shl 8) or b0
-            }
-
-            val ifdStart = aocPos + 6
-            val entryCount = readU16(ifdStart)
-            if (entryCount <= 0 || entryCount > 250) return null
-
-            var pos = ifdStart + 2
-            for (e in 0 until entryCount) {
-                if (pos + 12 > bytes.size) break
-                val tag = readU16(pos)
-                if (tag == 0x003F) {
-                    val count = if (bigEndian) {
-                        ((bytes[pos + 4].toInt() and 0xFF) shl 24) or
-                            ((bytes[pos + 5].toInt() and 0xFF) shl 16) or
-                            ((bytes[pos + 6].toInt() and 0xFF) shl 8) or
-                            (bytes[pos + 7].toInt() and 0xFF)
-                    } else {
-                        (bytes[pos + 4].toInt() and 0xFF) or
-                            ((bytes[pos + 5].toInt() and 0xFF) shl 8) or
-                            ((bytes[pos + 6].toInt() and 0xFF) shl 16) or
-                            ((bytes[pos + 7].toInt() and 0xFF) shl 24)
-                    }
-                    if (count in 2..4) {
-                        val b0 = bytes[pos + 8].toInt() and 0xFF
-                        val b1 = bytes[pos + 9].toInt() and 0xFF
-                        return PENTAX_LENS_TABLE[(b0 shl 8) or b1]
-                    }
+                fun readU16(offset: Int): Int {
+                    if (offset + 1 >= bytes.size) return 0
+                    val b0 = bytes[offset].toInt() and 0xFF
+                    val b1 = bytes[offset + 1].toInt() and 0xFF
+                    return if (bigEndian) (b0 shl 8) or b1 else (b1 shl 8) or b0
                 }
-                pos += 12
+
+                val ifdStart = aocPos + 6
+                val entryCount = readU16(ifdStart)
+                if (entryCount <= 0 || entryCount > 250) continue
+
+                var pos = ifdStart + 2
+                for (e in 0 until entryCount) {
+                    if (pos + 12 > bytes.size) break
+                    val tag = readU16(pos)
+                    if (tag == 0x003F) {
+                        val count = if (bigEndian) {
+                            ((bytes[pos + 4].toInt() and 0xFF) shl 24) or
+                                ((bytes[pos + 5].toInt() and 0xFF) shl 16) or
+                                ((bytes[pos + 6].toInt() and 0xFF) shl 8) or
+                                (bytes[pos + 7].toInt() and 0xFF)
+                        } else {
+                            (bytes[pos + 4].toInt() and 0xFF) or
+                                ((bytes[pos + 5].toInt() and 0xFF) shl 8) or
+                                ((bytes[pos + 6].toInt() and 0xFF) shl 16) or
+                                ((bytes[pos + 7].toInt() and 0xFF) shl 24)
+                        }
+                        if (count in 2..4) {
+                            val b0 = bytes[pos + 8].toInt() and 0xFF
+                            val b1 = bytes[pos + 9].toInt() and 0xFF
+                            val mapped = PENTAX_LENS_TABLE[(b0 shl 8) or b1]
+                            if (mapped != null) return mapped
+                        }
+                    }
+                    pos += 12
+                }
             }
             null
         } catch (_: Exception) {
@@ -151,7 +152,7 @@ object PentaxExifReader {
                 val den = p[1].toDouble()
                 if (den != 0.0) num / den else num
             } else raw.toDouble()
-            if (mm <= 0.0) "" else if (mm % 1.0 == 0.0) "${mm.toInt()}mm" else "${"%.1f".format(mm)}mm"
+            if (mm <= 0.0) "" else if (mm % 1.0 == 0.0) "${mm.toInt()}mm" else String.format(Locale.US, "%.1fmm", mm)
         } catch (_: Exception) { raw }
     }
 
@@ -171,7 +172,7 @@ object PentaxExifReader {
         if (raw.isNullOrBlank()) return ""
         return try {
             val v = parseRationalOrDouble(raw) ?: return raw.trim()
-            if (v <= 0.0) "" else if (v % 1.0 == 0.0) "${v.toInt()}" else "%.1f".format(v)
+            if (v <= 0.0) "" else if (v % 1.0 == 0.0) "${v.toInt()}" else String.format(Locale.US, "%.1f", v)
         } catch (_: Exception) { raw.trim() }
     }
 
@@ -181,7 +182,8 @@ object PentaxExifReader {
             val sec = parseRationalOrDouble(raw) ?: return raw.trim()
             when {
                 sec <= 0.0 -> ""
-                sec >= 1.0 -> if (sec % 1.0 == 0.0) "${sec.toInt()}s" else "${"%.1f".format(sec)}s"
+                sec >= 1.0 -> if (sec % 1.0 == 0.0) "${sec.toInt()}s" else String.format(Locale.US, "%.1fs", sec)
+                sec >= 0.667 -> String.format(Locale.US, "%.1fs", sec)
                 else -> "1/${kotlin.math.round(1.0 / sec).toInt().coerceAtLeast(1)}s"
             }
         } catch (_: Exception) { raw.trim() }

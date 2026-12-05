@@ -1,10 +1,12 @@
 package com.pentax.k1sync.util
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import androidx.core.content.FileProvider
 import com.pentax.k1sync.model.PhotoExif
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -21,7 +23,7 @@ object PhotoShareHelper {
         copyright: String = ""
     ): Result<Unit> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val shareDir = File(context.cacheDir, "shared").apply { mkdirs() }
                 // Keep share cache clean (retain last 6 files)
                 shareDir.listFiles()
@@ -29,10 +31,16 @@ object PhotoShareHelper {
                     ?.drop(5)
                     ?.forEach { it.delete() }
 
-                val cleanName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                val outFile = File(shareDir, if (cleanName.endsWith(".jpg", true)) cleanName else "$cleanName.jpg")
+                val cleanBase = fileName
+                    .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    .removeSuffix(".jpg")
+                    .removeSuffix(".JPG")
+                    .ifBlank { "PentaxK1" }
+                val outFile = File(shareDir, "${cleanBase}_${System.currentTimeMillis()}.jpg")
                 FileOutputStream(outFile).use { fos ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 95, fos)
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, fos)) {
+                        "分享图片 JPEG 编码失败"
+                    }
                 }
                 // Always embed sRGB ColorSpace tag (TAG_COLOR_SPACE = 1) & EXIF so shared photos match saved/preview colors on P3 screens!
                 MediaStoreSaver.writeExifToFile(outFile, exifToEmbed ?: PhotoExif(), artist, copyright)
@@ -45,6 +53,7 @@ object PhotoShareHelper {
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "image/jpeg"
                     putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri("", uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 val chooser = Intent.createChooser(shareIntent, "分享照片").apply {
@@ -53,6 +62,11 @@ object PhotoShareHelper {
                 withContext(Dispatchers.Main) {
                     context.startActivity(chooser)
                 }
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
         }
 }

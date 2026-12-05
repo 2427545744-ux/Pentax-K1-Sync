@@ -288,6 +288,7 @@ private fun RemoteLiveViewStage(
     val latestZoom by rememberUpdatedState(zoomLevel)
     val latestPan by rememberUpdatedState(panOffset)
     val latestOnZoomPan by rememberUpdatedState(onZoomPanChanged)
+    val latestLiveReady by rememberUpdatedState(liveActive && liveFrame != null && !liveFrame.isRecycled)
 
     // Clipped 3:2 Live View Monitor with Focus Peaking + Zebra HUD
     Box(
@@ -299,6 +300,7 @@ private fun RemoteLiveViewStage(
             .pointerInput(Unit) {
                 detectTapGestures(
                     onTap = { tap ->
+                        if (!latestLiveReady) return@detectTapGestures
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val h = size.height.toFloat().coerceAtLeast(1f)
                         val curZoom = latestZoom.coerceAtLeast(1f)
@@ -333,7 +335,7 @@ private fun RemoteLiveViewStage(
             },
         contentAlignment = Alignment.Center
     ) {
-        val frameBmp = liveFrame
+        val frameBmp = liveFrame?.takeIf { !it.isRecycled }
         if (frameBmp != null) {
             Image(
                 bitmap = frameBmp.asImageBitmap(),
@@ -756,6 +758,14 @@ private fun RemoteExposureDialBar(
     onSelectDial: (String?) -> Unit,
     viewModel: MainViewModel
 ) {
+    fun formatAv(raw: String): String {
+        val clean = raw.trim()
+        return if (clean.isEmpty() || clean.startsWith("-") || clean.equals("auto", ignoreCase = true)) {
+            clean.ifEmpty { "--" }
+        } else {
+            "F$clean"
+        }
+    }
     // Parameter Dial Bar
     Row(
         modifier = Modifier
@@ -764,7 +774,7 @@ private fun RemoteExposureDialBar(
             .padding(horizontal = 10.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        ExposureDialCell("Av", "F${params.av}", activeDialKey == "av", Modifier.weight(1f)) { onSelectDial(if (activeDialKey == "av") null else "av") }
+        ExposureDialCell("Av", formatAv(params.av), activeDialKey == "av", Modifier.weight(1f)) { onSelectDial(if (activeDialKey == "av") null else "av") }
         ExposureDialCell("Tv", ShootingParams.formatTvDisplay(params.tv), activeDialKey == "tv", Modifier.weight(1f)) { onSelectDial(if (activeDialKey == "tv") null else "tv") }
         ExposureDialCell("ISO", params.sv, activeDialKey == "sv", Modifier.weight(1f)) { onSelectDial(if (activeDialKey == "sv") null else "sv") }
         ExposureDialCell("EV", params.xv, activeDialKey == "xv", Modifier.weight(1f)) { onSelectDial(if (activeDialKey == "xv") null else "xv") }
@@ -785,7 +795,7 @@ private fun RemoteExposureDialBar(
         ) {
             items(options) { opt ->
                 val label = when (key) {
-                    "av" -> "F$opt"; "tv" -> ShootingParams.formatTvDisplay(opt); "wbMode" -> ShootingParams.formatWbDisplay(opt); else -> opt
+                    "av" -> formatAv(opt); "tv" -> ShootingParams.formatTvDisplay(opt); "wbMode" -> ShootingParams.formatWbDisplay(opt); else -> opt
                 }
                 val chosen = opt == currentVal
                 Box(
@@ -971,7 +981,7 @@ private fun RemoteShotModePanel(
                     Text("自定义多档包围曝光 (HDR)", color = InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     Text("拍完自动恢复原 EV", color = InkSecondary, fontSize = 10.sp)
                 }
-                PresetChipsRow("包围张数 (${aebState.shotCount} 张)", listOf(3, 5, 7), aebState.shotCount, { "${it}张" }) {
+                PresetChipsRow("包围张数 (${aebState.shotCount} 张)", listOf(3, 5, 7), aebState.shotCount, { "${it}张" }, enabled = !aebState.running) {
                     viewModel.updateAebConfig(it, aebState.stepEv)
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -985,11 +995,17 @@ private fun RemoteShotModePanel(
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (sel) PentaxGreen.copy(alpha = 0.2f) else ObsidianBg)
                                     .border(0.5.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
-                                    .clickable { viewModel.updateAebConfig(aebState.shotCount, step) }
+                                    .clickable(enabled = !aebState.running) { viewModel.updateAebConfig(aebState.shotCount, step) }
                                     .padding(vertical = 7.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("±${"%.1f".format(step)}EV", color = if (sel) PentaxGreen else InkPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                                Text(
+                                    "±${"%.1f".format(step)}EV",
+                                    color = if (sel) PentaxGreen else if (aebState.running) InkSecondary else InkPrimary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal
+                                )
                             }
                         }
                     }
@@ -1006,7 +1022,7 @@ private fun RemoteShotModePanel(
                 if (aebState.running) {
                     val totalToShoot = aebState.activeTotalShots.coerceAtLeast(1)
                     LinearProgressIndicator(
-                        progress = { aebState.currentShot.toFloat() / totalToShoot },
+                        progress = { (aebState.currentShot.toFloat() / totalToShoot).coerceIn(0f, 1f) },
                         color = PentaxGreen, trackColor = ObsidianBg,
                         modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape)
                     )
@@ -1044,15 +1060,15 @@ private fun RemoteShotModePanel(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                PresetChipsRow("拍摄间隔 (${intervalState.intervalSec}s)", listOf(3, 5, 10, 30), intervalState.intervalSec, { "${it}s" }) {
+                PresetChipsRow("拍摄间隔 (${intervalState.intervalSec}s)", listOf(3, 5, 10, 30), intervalState.intervalSec, { "${it}s" }, enabled = !intervalState.running) {
                     viewModel.updateIntervalConfig(it, intervalState.totalShots)
                 }
-                PresetChipsRow("总张数 (${intervalState.totalShots} 张)", listOf(10, 30, 60, 120), intervalState.totalShots, { "$it" }) {
+                PresetChipsRow("总张数 (${intervalState.totalShots} 张)", listOf(10, 30, 60, 120), intervalState.totalShots, { "$it" }, enabled = !intervalState.running) {
                     viewModel.updateIntervalConfig(intervalState.intervalSec, it)
                 }
                 if (intervalState.running) {
                     LinearProgressIndicator(
-                        progress = { intervalState.shotsTaken.toFloat() / intervalState.totalShots.coerceAtLeast(1) },
+                        progress = { (intervalState.shotsTaken.toFloat() / intervalState.totalShots.coerceAtLeast(1)).coerceIn(0f, 1f) },
                         color = PentaxGreen, trackColor = ObsidianBg,
                         modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape)
                     )
@@ -1098,7 +1114,7 @@ private fun RemoteShotModePanel(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                PresetChipsRow("常用快捷秒数", listOf(15, 30, 60, 120, 300), bulbState.targetSec, { "${it}s" }) {
+                PresetChipsRow("常用快捷秒数", listOf(15, 30, 60, 120, 300), bulbState.targetSec, { "${it}s" }, enabled = !bulbState.running) {
                     viewModel.updateBulbTarget(it)
                 }
                 if (bulbState.running) {
@@ -1458,7 +1474,14 @@ private fun ExposureDialCell(label: String, value: String, selected: Boolean, mo
 }
 
 @Composable
-private fun PresetChipsRow(title: String, values: List<Int>, selected: Int, format: (Int) -> String, onSelect: (Int) -> Unit) {
+private fun PresetChipsRow(
+    title: String,
+    values: List<Int>,
+    selected: Int,
+    format: (Int) -> String,
+    enabled: Boolean = true,
+    onSelect: (Int) -> Unit
+) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(title, color = InkSecondary, fontSize = 12.sp)
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1470,11 +1493,17 @@ private fun PresetChipsRow(title: String, values: List<Int>, selected: Int, form
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (isSel) PentaxGreen.copy(alpha = 0.2f) else ObsidianBg)
                         .border(0.5.dp, if (isSel) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
-                        .clickable { onSelect(v) }
+                        .clickable(enabled = enabled) { onSelect(v) }
                         .padding(vertical = 7.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(format(v), color = if (isSel) PentaxGreen else InkPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal)
+                    Text(
+                        format(v),
+                        color = if (isSel) PentaxGreen else if (enabled) InkPrimary else InkSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                    )
                 }
             }
         }

@@ -1,6 +1,7 @@
 package com.pentax.k1sync.util
 
 import java.util.Calendar
+import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.PI
 import kotlin.math.acos
@@ -130,7 +131,7 @@ object ExposureCalculator {
 
     fun formatMeters(m: Double): String {
         if (m.isInfinite()) return "∞ 无穷远"
-        return if (m < 10.0) "${"%.2f".format(m)} m" else "${"%.1f".format(m)} m"
+        return if (m < 10.0) String.format(Locale.US, "%.2f m", m) else String.format(Locale.US, "%.1f m", m)
     }
 
     fun computeOfflineSolarSchedule(
@@ -162,7 +163,7 @@ object ExposureCalculator {
             val haDeg = Math.toDegrees(acos(cosHa))
             val mins = solarNoonMin + (if (isEvening) 4.0 * haDeg else -4.0 * haDeg)
             val wrapped = ((mins.roundToInt() % 1440) + 1440) % 1440
-            return "%02d:%02d".format(wrapped / 60, wrapped % 60)
+            return String.format(Locale.US, "%02d:%02d", wrapped / 60, wrapped % 60)
         }
 
         return SolarSchedule(
@@ -177,13 +178,16 @@ object ExposureCalculator {
     }
 
     fun formatDurationHuman(seconds: Double): String {
-        if (seconds < 1.0) {
-            val denom = (1.0 / seconds.coerceAtLeast(1e-4)).roundToInt().coerceAtLeast(1)
+        if (seconds < 0.667) {
+            val denom = (1.0 / seconds.coerceAtLeast(1e-4)).roundToInt().coerceAtLeast(2)
             return "1/${denom}s"
+        }
+        if (seconds < 1.0) {
+            return String.format(Locale.US, "%.1fs", seconds)
         }
         val rounded = seconds.roundToInt()
         return when {
-            rounded < 60 -> "${"%.1f".format(seconds)}s"
+            rounded < 60 -> String.format(Locale.US, "%.1fs", seconds)
             rounded < 3600 -> "${rounded / 60}分 ${rounded % 60}秒 (${rounded}s)"
             else -> "${rounded / 3600}小时 ${(rounded % 3600) / 60}分 (${rounded}s)"
         }

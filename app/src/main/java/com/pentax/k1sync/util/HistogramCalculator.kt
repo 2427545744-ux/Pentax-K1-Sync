@@ -9,6 +9,14 @@ import kotlin.math.max
 object HistogramCalculator {
 
     suspend fun compute(bitmap: Bitmap, bins: Int = 64): HistogramData = withContext(Dispatchers.Default) {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return@withContext HistogramData(
+                luma = FloatArray(bins),
+                red = FloatArray(bins),
+                green = FloatArray(bins),
+                blue = FloatArray(bins)
+            )
+        }
         val sampleW = 160
         val sampleH = (bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1) * sampleW)
             .toInt().coerceIn(60, 220)
@@ -21,17 +29,16 @@ object HistogramCalculator {
         val red = IntArray(bins)
         val green = IntArray(bins)
         val blue = IntArray(bins)
-        val scale = (bins - 1) / 255f
 
         for (px in pixels) {
             val r = (px shr 16) and 0xFF
             val g = (px shr 8) and 0xFF
             val b = px and 0xFF
             val y = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
-            luma[(y * scale).toInt()]++
-            red[(r * scale).toInt()]++
-            green[(g * scale).toInt()]++
-            blue[(b * scale).toInt()]++
+            luma[(y * bins / 256).coerceIn(0, bins - 1)]++
+            red[(r * bins / 256).coerceIn(0, bins - 1)]++
+            green[(g * bins / 256).coerceIn(0, bins - 1)]++
+            blue[(b * bins / 256).coerceIn(0, bins - 1)]++
         }
 
         var interiorMax = 1

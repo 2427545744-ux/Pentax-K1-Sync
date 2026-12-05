@@ -19,6 +19,8 @@ import kotlin.math.sin
 
 class MockPentaxK1Repository {
 
+    private val lock = Any()
+
     private var currentParams = ShootingParams(
         av = "1.8", tv = "1.500", sv = "100", xv = "0.0", wbMode = "daylight", exposureMode = "AV"
     )
@@ -86,9 +88,9 @@ class MockPentaxK1Repository {
         ssid = "PENTAX_K1_DEMO"
     )
 
-    fun getParams(): ShootingParams = currentParams
+    fun getParams(): ShootingParams = synchronized(lock) { currentParams }
 
-    fun setParam(key: String, value: String): ShootingParams {
+    fun setParam(key: String, value: String): ShootingParams = synchronized(lock) {
         currentParams = when (key) {
             "av" -> currentParams.copy(av = value)
             "tv" -> currentParams.copy(tv = value)
@@ -97,17 +99,17 @@ class MockPentaxK1Repository {
             "wbMode" -> currentParams.copy(wbMode = value)
             else -> currentParams
         }
-        return currentParams
+        currentParams
     }
 
-    fun listPhotos(slot: StorageSlot): List<CameraPhoto> {
+    fun listPhotos(slot: StorageSlot): List<CameraPhoto> = synchronized(lock) {
         val raw = if (slot == StorageSlot.SD1) sd1Photos else sd2Photos
-        return raw.map { p ->
+        raw.map { p ->
             p.copy(sortKey = CameraPhoto.computeChronologicalSortKey(p.dir, p.file, p.exif?.dateTime))
         }
     }
 
-    fun shootNewPhoto(): CameraPhoto {
+    fun shootNewPhoto(): CameraPhoto = synchronized(lock) {
         val fileName = "IMGP${shotCounter++}.JPG"
         val newPhoto = CameraPhoto(
             dir = "105_1122", file = fileName, slot = StorageSlot.SD1,
@@ -119,7 +121,7 @@ class MockPentaxK1Repository {
             )
         )
         sd1Photos.add(0, newPhoto)
-        return newPhoto
+        newPhoto
     }
 
     fun renderMockPhotoBytes(photo: CameraPhoto, width: Int, height: Int): ByteArray {

@@ -18,6 +18,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import android.net.Network
+import android.net.Uri
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.FormBody
@@ -31,6 +32,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -40,6 +42,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.SocketFactory
 
 class PentaxK1ApiClient(
     private val wifiBinder: WifiNetworkBinder,
@@ -52,12 +56,14 @@ class PentaxK1ApiClient(
     private val transferSockLock = Any()
     private var reusableTransferSocket: Socket? = null
     private var reusableTransferIn: BufferedInputStream? = null
+    private var reusableTransferNetwork: Network? = null
 
     fun closeTransferKeepAliveSocket() {
         synchronized(transferSockLock) {
             try { reusableTransferSocket?.close() } catch (_: Exception) {}
             reusableTransferSocket = null
             reusableTransferIn = null
+            reusableTransferNetwork = null
         }
     }
 
@@ -72,28 +78,45 @@ class PentaxK1ApiClient(
             try { sock.close() } catch (_: Exception) {}
         }
     }
-    private var activeWebSocket: WebSocket? = null
+    private val wsLock = Any()
+    private val activeWebSocket = AtomicReference<WebSocket?>(null)
     private val clientLock = Any()
     private var sharedBaseClient: OkHttpClient? = null
     private var sharedClientNetwork: Network? = null
+
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    private fun JSONObject.optCleanString(key: String, fallback: String = ""): String =
+        if (isNull(key)) fallback else optString(key, fallback)
 
     /**
      * Reuses a single OkHttpClient (ConnectionPool + Dispatcher) bound to the active K-1 Network,
      * only recreating the base client when the bound Wi-Fi Network instance changes.
      */
     private fun getSharedBaseClient(): OkHttpClient {
-        val currentNet = wifiBinder.boundNetwork.value
         synchronized(clientLock) {
+            val currentNet = wifiBinder.boundNetwork.value
             val existing = sharedBaseClient
             if (existing != null && sharedClientNetwork === currentNet) {
                 return existing
+            }
+            if (existing != null) {
+                try { existing.connectionPool.evictAll() } catch (_: Exception) {}
+                try { existing.dispatcher.executorService.shutdown() } catch (_: Exception) {}
             }
             val dispatcher = Dispatcher().apply {
                 maxRequests = 12
                 maxRequestsPerHost = 6
             }
+            val sf = currentNet?.socketFactory ?: SocketFactory.getDefault()
             val created = OkHttpClient.Builder()
-                .socketFactory(wifiBinder.getSocketFactory())
+                .socketFactory(sf)
                 .dns(wifiBinder.getDns())
                 .connectionPool(ConnectionPool(6, 45, TimeUnit.SECONDS))
                 .dispatcher(dispatcher)
@@ -114,10 +137,15 @@ class PentaxK1ApiClient(
         }
     }
 
-    private fun buildClient(readTimeoutSec: Long = 15L, connectTimeoutSec: Long = 5L): OkHttpClient {
+    private fun buildClient(
+        readTimeoutSec: Long = 15L,
+        connectTimeoutSec: Long = 5L,
+        retryOnConnectionFailure: Boolean = true
+    ): OkHttpClient {
         return getSharedBaseClient().newBuilder()
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(retryOnConnectionFailure)
             .build()
     }
 
@@ -128,15 +156,18 @@ class PentaxK1ApiClient(
         connectTimeoutSec: Long = 5L,
         request: Request,
         silentLog: Boolean = false,
+        retryOnConnectionFailure: Boolean = true,
         parser: (Response, String) -> T
     ): T {
         val t0 = System.currentTimeMillis()
+        var logged = false
         try {
-            buildClient(readTimeoutSec, connectTimeoutSec).newCall(request).execute().use { resp ->
+            buildClient(readTimeoutSec, connectTimeoutSec, retryOnConnectionFailure).newCall(request).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 val elapsed = System.currentTimeMillis() - t0
                 if (!silentLog || !resp.isSuccessful) {
                     ApiDebugLogger.record(method, path, resp.code, elapsed, text.ifBlank { "(empty)" })
+                    logged = true
                 }
                 if (!resp.isSuccessful) error("HTTP ${resp.code}: ${text.take(100)}")
                 val trimmed = text.trim()
@@ -145,31 +176,35 @@ class PentaxK1ApiClient(
                     if (json != null && json.has("errCode")) {
                         val errCode = json.optInt("errCode", 200)
                         if (errCode != 200 && errCode != 0) {
-                            val errMsg = json.optString("errMsg", "Camera rejected command")
+                            val errMsg = json.optCleanString("errMsg", "Camera rejected command")
                             error("K-1 拒绝操作 (errCode $errCode: $errMsg)")
                         }
                     }
                 }
                 return parser(resp, text)
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            val elapsed = System.currentTimeMillis() - t0
-            ApiDebugLogger.record(method, path, 0, elapsed, e.localizedMessage ?: e.javaClass.simpleName)
+            if (!logged) {
+                val elapsed = System.currentTimeMillis() - t0
+                ApiDebugLogger.record(method, path, 0, elapsed, e.localizedMessage ?: e.javaClass.simpleName)
+            }
             throw e
         }
     }
 
     suspend fun pingAndFetchProps(fastProbe: Boolean = false): Result<Pair<CameraInfo, ShootingParams>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingCancellable {
                 val path = "/v1/props"
                 val req = Request.Builder().url("$baseUrl$path").get().build()
                 val cTimeout = if (fastProbe) 2L else 5L
                 val rTimeout = if (fastProbe) 3L else 8L
                 executeLogged("GET", path, rTimeout, cTimeout, req) { _, bodyStr ->
                     val json = JSONObject(bodyStr)
-                    val model = json.optString("model", "PENTAX K-1").ifBlank { "PENTAX K-1" }
-                    val fw = json.optString("firmwareVersion", "")
+                    val model = json.optCleanString("model", "PENTAX K-1").ifBlank { "PENTAX K-1" }
+                    val fw = json.optCleanString("firmwareVersion", "")
                     val battery = json.optInt("battery", 100)
 
                     val storagesList = mutableListOf<StorageStatus>()
@@ -177,13 +212,13 @@ class PentaxK1ApiClient(
                     if (storagesArr != null) {
                         for (i in 0 until storagesArr.length()) {
                             val obj = storagesArr.optJSONObject(i) ?: continue
-                            val name = obj.optString("name", "").lowercase()
+                            val name = obj.optCleanString("name", "").lowercase(Locale.US)
                             val slot = if (name.contains("2")) StorageSlot.SD2 else StorageSlot.SD1
                             storagesList += StorageStatus(
                                 slot = slot,
                                 available = obj.optBoolean("available", obj.optBoolean("equipped", true)),
                                 remainShots = obj.optInt("remain", 0),
-                                format = obj.optString("format", "")
+                                format = obj.optCleanString("format", "")
                             )
                         }
                     }
@@ -194,12 +229,14 @@ class PentaxK1ApiClient(
 
                     val defaultParams = ShootingParams()
                     val params = ShootingParams(
-                        av = json.optString("av", defaultParams.av),
-                        tv = json.optString("tv", defaultParams.tv),
-                        sv = json.optString("sv", defaultParams.sv),
-                        xv = json.optString("xv", defaultParams.xv),
-                        wbMode = json.optString("WBMode", "").ifBlank { json.optString("wbMode", defaultParams.wbMode) },
-                        exposureMode = json.optString("exposureMode", defaultParams.exposureMode),
+                        av = json.optCleanString("av", defaultParams.av).ifBlank { defaultParams.av },
+                        tv = json.optCleanString("tv", defaultParams.tv).ifBlank { defaultParams.tv },
+                        sv = json.optCleanString("sv", defaultParams.sv).ifBlank { defaultParams.sv },
+                        xv = json.optCleanString("xv", defaultParams.xv).ifBlank { defaultParams.xv },
+                        wbMode = json.optCleanString("WBMode", "").ifBlank {
+                            json.optCleanString("wbMode", defaultParams.wbMode).ifBlank { defaultParams.wbMode }
+                        },
+                        exposureMode = json.optCleanString("exposureMode", defaultParams.exposureMode).ifBlank { defaultParams.exposureMode },
                         avList = json.optJSONArray("avList").toStringList(defaultParams.avList),
                         tvList = json.optJSONArray("tvList").toStringList(defaultParams.tvList),
                         svList = json.optJSONArray("svList").toStringList(defaultParams.svList),
@@ -217,44 +254,46 @@ class PentaxK1ApiClient(
         }
 
     suspend fun fetchCameraParams(current: ShootingParams): Result<ShootingParams> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val path = "/v1/params/camera"
             val req = Request.Builder().url("$baseUrl$path").get().build()
             executeLogged("GET", path, 8, 5, req) { _, bodyStr ->
                 val json = JSONObject(bodyStr)
                 current.copy(
-                    av = json.optString("av", current.av),
-                    tv = json.optString("tv", current.tv),
-                    sv = json.optString("sv", current.sv),
-                    xv = json.optString("xv", current.xv),
-                    wbMode = json.optString("WBMode", "").ifBlank { json.optString("wbMode", current.wbMode) },
-                    exposureMode = json.optString("exposureMode", current.exposureMode)
+                    av = json.optCleanString("av", current.av).ifBlank { current.av },
+                    tv = json.optCleanString("tv", current.tv).ifBlank { current.tv },
+                    sv = json.optCleanString("sv", current.sv).ifBlank { current.sv },
+                    xv = json.optCleanString("xv", current.xv).ifBlank { current.xv },
+                    wbMode = json.optCleanString("WBMode", "").ifBlank {
+                        json.optCleanString("wbMode", current.wbMode).ifBlank { current.wbMode }
+                    },
+                    exposureMode = json.optCleanString("exposureMode", current.exposureMode).ifBlank { current.exposureMode }
                 )
             }
         }
     }
 
     suspend fun updateCameraParam(key: String, value: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val wireKey = if (key.equals("wbMode", ignoreCase = true)) "WBMode" else key
-            val primary = runCatching {
+            val primary = runCatchingCancellable {
                 val body = FormBody.Builder().add(wireKey, value).build()
                 val req = Request.Builder().url("$baseUrl/v1/params/camera").put(body).build()
                 executeLogged("PUT", "/v1/params/camera ($wireKey=$value)", 8, 5, req) { _, _ -> Unit }
             }
-            if (primary.isSuccess) return@runCatching
+            if (primary.isSuccess) return@runCatchingCancellable
             if (wireKey == "WBMode") {
                 val fallbackBody = FormBody.Builder().add("wbMode", value).build()
                 val fallbackReq = Request.Builder().url("$baseUrl/v1/params/camera").put(fallbackBody).build()
                 executeLogged("PUT", "/v1/params/camera (wbMode=$value)", 8, 5, fallbackReq) { _, _ -> Unit }
-                return@runCatching
+                return@runCatchingCancellable
             }
             throw (primary.exceptionOrNull() ?: IllegalStateException("相机命令执行失败"))
         }
     }
 
     suspend fun syncPhoneTimeToCamera(): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val formatted = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
             val body = FormBody.Builder().add("datetime", formatted).build()
             val req = Request.Builder().url("$baseUrl/v1/params/device").put(body).build()
@@ -263,7 +302,7 @@ class PentaxK1ApiClient(
     }
 
     suspend fun listPhotos(slot: StorageSlot, silentLog: Boolean = false): Result<List<CameraPhoto>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val path = "/v1/photos?storage=${slot.apiName}"
             val req = Request.Builder().url("$baseUrl$path").get().build()
             val readSec = if (silentLog) 10L else 20L
@@ -273,11 +312,11 @@ class PentaxK1ApiClient(
                 val result = mutableListOf<CameraPhoto>()
                 for (i in 0 until dirs.length()) {
                     val dirObj = dirs.optJSONObject(i) ?: continue
-                    val dirName = dirObj.optString("name", "")
+                    val dirName = dirObj.optCleanString("name", "")
                     val files = dirObj.optJSONArray("files") ?: continue
                     val dateLabel = CameraPhoto.formatUnifiedDateGroup(dirName)
                     for (j in 0 until files.length()) {
-                        val fileName = files.optString(j, "")
+                        val fileName = if (files.isNull(j)) "" else files.optString(j, "")
                         if (fileName.isBlank()) continue
                         val upper = fileName.uppercase(Locale.US)
                         val isRaw = upper.endsWith(".PEF") || upper.endsWith(".DNG")
@@ -300,22 +339,26 @@ class PentaxK1ApiClient(
     }
 
     suspend fun fetchPhotoInfo(photo: CameraPhoto): Result<PhotoExif> = withContext(Dispatchers.IO) {
-        runCatching {
-            val path = "/v1/photos/${photo.dir}/${photo.file}/info?storage=${photo.slot.apiName}"
+        runCatchingCancellable {
+            val encDir = Uri.encode(photo.dir)
+            val encFile = Uri.encode(photo.file)
+            val path = "/v1/photos/$encDir/$encFile/info?storage=${photo.slot.apiName}"
             val req = Request.Builder().url("$baseUrl$path").get().build()
             executeLogged("GET", path, 10, 5, req) { _, bodyStr ->
                 val json = JSONObject(bodyStr)
-                val focal = json.optString("focalLength", json.optString("focal", ""))
-                val rawDate = json.optString("datetime", "")
+                val focal = json.optCleanString("focalLength", "").ifBlank { json.optCleanString("focal", "") }
+                val rawDate = json.optCleanString("datetime", "")
                 val cleanDate = rawDate.replace("T", " ").replace("-", ".")
+                val rawTv = json.optCleanString("tv", "")
+                val cleanTv = if (rawTv.isNotBlank()) ShootingParams.formatTvDisplay(rawTv) else ""
                 PhotoExif(
-                    cameraModel = json.optString("cameraModel", "PENTAX K-1").ifBlank { "PENTAX K-1" },
-                    lensModel = json.optString("lensModel", "").trim(),
+                    cameraModel = json.optCleanString("cameraModel", "PENTAX K-1").ifBlank { "PENTAX K-1" },
+                    lensModel = json.optCleanString("lensModel", "").trim(),
                     focalLength = focal,
-                    aperture = json.optString("av", ""),
-                    shutterSpeed = json.optString("tv", ""),
-                    iso = json.optString("sv", ""),
-                    exposureComp = json.optString("xv", ""),
+                    aperture = json.optCleanString("av", ""),
+                    shutterSpeed = cleanTv,
+                    iso = json.optCleanString("sv", ""),
+                    exposureComp = json.optCleanString("xv", ""),
                     dateTime = cleanDate
                 )
             }
@@ -328,15 +371,17 @@ class PentaxK1ApiClient(
         useOkHttpCompat: Boolean = false,
         onProgress: ((Long, Long) -> Unit)? = null
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
-        runCatching {
-            val path = "/v1/photos/${photo.dir}/${photo.file}?size=$size&storage=${photo.slot.apiName}"
+        runCatchingCancellable {
+            val encDir = Uri.encode(photo.dir)
+            val encFile = Uri.encode(photo.file)
+            val path = "/v1/photos/$encDir/$encFile?size=$size&storage=${photo.slot.apiName}"
             if (size == "thumb") {
                 val req = Request.Builder()
                     .url("$baseUrl$path")
                     .header("Accept-Encoding", "identity")
                     .get()
                     .build()
-                return@runCatching buildClient(20L).newCall(req).execute().use { resp ->
+                return@runCatchingCancellable buildClient(20L).newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) error("下载缩略图失败: HTTP ${resp.code}")
                     val body = resp.body ?: error("响应内容为空")
                     body.bytes()
@@ -365,8 +410,10 @@ class PentaxK1ApiClient(
         useOkHttpCompat: Boolean = false,
         onProgress: ((Long, Long) -> Unit)? = null
     ): Result<Long> = withContext(Dispatchers.IO) {
-        runCatching {
-            val path = "/v1/photos/${photo.dir}/${photo.file}?size=$size&storage=${photo.slot.apiName}"
+        runCatchingCancellable {
+            val encDir = Uri.encode(photo.dir)
+            val encFile = Uri.encode(photo.file)
+            val path = "/v1/photos/$encDir/$encFile?size=$size&storage=${photo.slot.apiName}"
             downloadPathToStreamInternal(
                 path = path,
                 isFull = (size == "full"),
@@ -424,6 +471,7 @@ class PentaxK1ApiClient(
             }
             val body = resp.body ?: error("响应内容为空")
             val total = body.contentLength()
+            if (total == 0L) error("相机返回空文件 (Content-Length=0)")
             val input = body.byteStream()
             val buf = ByteArray(64 * 1024)
             var readTotal = 0L
@@ -441,13 +489,14 @@ class PentaxK1ApiClient(
                     }
                 }
             }
+            if (readTotal == 0L) error("未收到有效照片数据 (0 B)")
             if (total > 0L && readTotal < total) {
                 error("下载未完整 ($readTotal / $total B)")
             }
             onProgress?.invoke(readTotal, if (total > 0L) total else readTotal)
             val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
             val mbps = (readTotal / (1024.0 * 1024.0)) / (elapsed / 1000.0)
-            ApiDebugLogger.record("GET", path, resp.code, elapsed, "okHttpStream ${readTotal}B (${"%.2f".format(mbps)} MB/s)")
+            ApiDebugLogger.record("GET", path, resp.code, elapsed, "okHttpStream ${readTotal}B (${String.format(Locale.US, "%.2f", mbps)} MB/s)")
             return readTotal
         }
         } finally {
@@ -473,45 +522,59 @@ class PentaxK1ApiClient(
         val t0 = System.currentTimeMillis()
 
         for (sockAttempt in 0..1) {
+            val currentNet = wifiBinder.boundNetwork.value
             var socket: Socket? = null
             var rawIn: BufferedInputStream? = null
             var wasReused = false
             var keepAliveOk = false
+            var headersParsed = false
             var bytesWrittenInAttempt = 0L
+            var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
             try {
                 synchronized(transferSockLock) {
                     val existing = reusableTransferSocket
                     val existingIn = reusableTransferIn
-                    if (sockAttempt == 0 && existing != null && existingIn != null && !existing.isClosed && existing.isConnected) {
+                    val existingNet = reusableTransferNetwork
+                    if (existing != null && existingNet !== currentNet) {
+                        try { existing.close() } catch (_: Exception) {}
+                        reusableTransferSocket = null
+                        reusableTransferIn = null
+                        reusableTransferNetwork = null
+                    } else if (sockAttempt == 0 && existing != null && existingIn != null && !existing.isClosed && existing.isConnected) {
                         socket = existing
                         rawIn = existingIn
                         reusableTransferSocket = null
                         reusableTransferIn = null
+                        reusableTransferNetwork = null
                         wasReused = true
                     }
                 }
                 val activeSock: Socket
                 val activeIn: BufferedInputStream
                 if (socket == null || rawIn == null) {
-                    val fresh = wifiBinder.getSocketFactory().createSocket()
+                    val fresh = (currentNet?.socketFactory ?: SocketFactory.getDefault()).createSocket()
+                    socket = fresh
+                    cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                        if (cause is CancellationException) {
+                            try { fresh.close() } catch (_: Exception) {}
+                        }
+                    }
                     try { fresh.receiveBufferSize = 64 * 1024 } catch (_: Exception) {}
                     try { fresh.tcpNoDelay = true } catch (_: Exception) {}
                     fresh.soTimeout = if (isFull) 45_000 else 20_000
                     fresh.connect(InetSocketAddress(host, port), 5_000)
-                    socket = fresh
                     rawIn = BufferedInputStream(fresh.getInputStream(), 64 * 1024)
                     activeSock = fresh
                     activeIn = rawIn
                 } else {
                     activeSock = socket
                     activeIn = rawIn
-                    activeSock.soTimeout = if (isFull) 45_000 else 20_000
-                }
-
-                val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                    if (cause is CancellationException) {
-                        try { activeSock.close() } catch (_: Exception) {}
+                    cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                        if (cause is CancellationException) {
+                            try { activeSock.close() } catch (_: Exception) {}
+                        }
                     }
+                    activeSock.soTimeout = if (isFull) 45_000 else 20_000
                 }
 
                 val reqStr = buildString {
@@ -536,6 +599,7 @@ class PentaxK1ApiClient(
                     error("K-1 未返回响应头（空响应）")
                 }
 
+                headersParsed = true
                 val statusCode = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 0
                 val headers = LinkedHashMap<String, String>()
                 while (true) {
@@ -555,10 +619,12 @@ class PentaxK1ApiClient(
                 val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
                 val isChunked = headers["transfer-encoding"].orEmpty().contains("chunked", ignoreCase = true)
                 val serverClosing = headers["connection"].orEmpty().contains("close", ignoreCase = true)
+                if (!isChunked && contentLength == 0L) {
+                    error("相机返回空文件 (Content-Length=0)")
+                }
                 val buf = ByteArray(64 * 1024)
                 var readTotal = 0L
                 var lastProgressMs = 0L
-                try {
                 if (!isChunked && contentLength > 0L) {
                     var remaining = contentLength
                     while (remaining > 0L) {
@@ -582,10 +648,10 @@ class PentaxK1ApiClient(
                         error("下载未完整 ($readTotal / $contentLength B)")
                     }
                     keepAliveOk = !serverClosing
-                } else {
-                    val bodyIn: InputStream = if (isChunked) ChunkedHttpInputStream(activeIn) else activeIn
+                } else if (isChunked) {
+                    val chunkedIn = ChunkedHttpInputStream(activeIn)
                     var count: Int
-                    while (bodyIn.read(buf).also { count = it } != -1) {
+                    while (chunkedIn.read(buf).also { count = it } != -1) {
                         currentCoroutineContext().ensureActive()
                         output.write(buf, 0, count)
                         readTotal += count
@@ -598,20 +664,47 @@ class PentaxK1ApiClient(
                             }
                         }
                     }
-                    keepAliveOk = isChunked && !serverClosing
+                    if (!chunkedIn.completedCleanly) {
+                        throw EOFException("分块传输提前中断 ($readTotal B)")
+                    }
+                    keepAliveOk = !serverClosing && chunkedIn.completedCleanly
+                } else {
+                    var count: Int
+                    while (activeIn.read(buf).also { count = it } != -1) {
+                        currentCoroutineContext().ensureActive()
+                        output.write(buf, 0, count)
+                        readTotal += count
+                        bytesWrittenInAttempt = readTotal
+                        if (onProgress != null) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressMs >= 150L) {
+                                lastProgressMs = now
+                                onProgress.invoke(readTotal, contentLength)
+                            }
+                        }
+                    }
+                    keepAliveOk = false
+                }
+                if (readTotal == 0L) {
+                    error("未收到有效照片数据 (0 B)")
                 }
 
                 onProgress?.invoke(readTotal, if (contentLength > 0L) contentLength else readTotal)
                 val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                 val mbps = (readTotal / (1024.0 * 1024.0)) / (elapsed / 1000.0)
                 val tag = if (wasReused) "fastTCP-KA" else "fastTCP"
-                ApiDebugLogger.record("GET", path, statusCode, elapsed, "$tag ${readTotal}B (${"%.2f".format(mbps)} MB/s)")
+                ApiDebugLogger.record("GET", path, statusCode, elapsed, "$tag ${readTotal}B (${String.format(Locale.US, "%.2f", mbps)} MB/s)")
 
-                if (keepAliveOk) {
+                // Dispose cancel handle BEFORE returning socket to pool so later cancellation cannot close another task's socket
+                cancelHandle?.dispose()
+                cancelHandle = null
+
+                if (keepAliveOk && wifiBinder.boundNetwork.value === currentNet) {
                     synchronized(transferSockLock) {
                         if (reusableTransferSocket == null) {
                             reusableTransferSocket = activeSock
                             reusableTransferIn = activeIn
+                            reusableTransferNetwork = currentNet
                         } else {
                             try { activeSock.close() } catch (_: Exception) {}
                         }
@@ -620,20 +713,18 @@ class PentaxK1ApiClient(
                     try { activeSock.close() } catch (_: Exception) {}
                 }
                 return readTotal
-                } finally {
-                    cancelHandle?.dispose()
-                }
             } catch (ce: CancellationException) {
                 try { socket?.close() } catch (_: Exception) {}
                 throw ce
             } catch (e: Exception) {
                 try { socket?.close() } catch (_: Exception) {}
-                // CRITICAL: Only retry a stale keep-alive socket if ZERO bytes were written into `output`,
-                // preventing partial+full stream concatenation corruption!
-                if (wasReused && sockAttempt == 0 && bytesWrittenInAttempt == 0L) {
+                // CRITICAL: Only retry a stale keep-alive socket on network IOException BEFORE response headers & body!
+                if (wasReused && sockAttempt == 0 && bytesWrittenInAttempt == 0L && !headersParsed && e is IOException) {
                     continue
                 }
                 throw e
+            } finally {
+                cancelHandle?.dispose()
             }
         }
         error("下载连接异常")
@@ -641,26 +732,28 @@ class PentaxK1ApiClient(
 
     suspend fun triggerAutoFocus(xPercent: Int? = null, yPercent: Int? = null): Result<Boolean> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingCancellable {
                 if (xPercent != null && yPercent != null) {
                     // Clamp to K-1 real hardware focusEffectiveArea [70, 64] (X: 15..85, Y: 18..82)
                     val posVal = "${xPercent.coerceIn(15, 85)},${yPercent.coerceIn(18, 82)}"
                     // CRITICAL: addEncoded keeps the literal comma ',' unencoded (`pos=50,50`)!
                     val form = FormBody.Builder().addEncoded("pos", posVal).build()
                     val req = Request.Builder().url("$baseUrl/v1/lens/focus").post(form).build()
-                    val firstTry = runCatching {
-                        executeLogged("POST", "/v1/lens/focus (pos=$posVal)", 12, 5, req) { _, bodyStr ->
+                    val firstTry = runCatchingCancellable {
+                        executeLogged("POST", "/v1/lens/focus (pos=$posVal)", 12, 5, req, retryOnConnectionFailure = false) { _, bodyStr ->
                             parseFocusResult(bodyStr)
                         }
                     }
                     if (firstTry.isSuccess) {
                         val focused = firstTry.getOrThrow()
                         if (!focused) error("相机未合焦 (focused=false)，请点选高反差边缘或确认机身已开启 LV")
-                        return@runCatching true
+                        return@runCatchingCancellable true
                     }
-                    // If K-1 rejected `pos` (e.g. LV AF mode not set to Select), fall through to center AF
+                    // Only fall back to center AF if K-1 explicitly rejected `pos` with 400 (not timeout/network error)
                     val msg = firstTry.exceptionOrNull()?.message.orEmpty()
-                    if (msg.contains("focused=false")) throw (firstTry.exceptionOrNull() ?: IllegalStateException(msg))
+                    if (!msg.contains("400")) {
+                        throw (firstTry.exceptionOrNull() ?: IllegalStateException(msg.ifBlank { "自动对焦失败" }))
+                    }
                 }
 
                 // Fallback: trigger AF at camera's active focus point
@@ -668,7 +761,7 @@ class PentaxK1ApiClient(
                     .url("$baseUrl/v1/lens/focus")
                     .post(FormBody.Builder().build())
                     .build()
-                val focused = executeLogged("POST", "/v1/lens/focus (active-point)", 12, 5, fallbackReq) { _, bodyStr ->
+                val focused = executeLogged("POST", "/v1/lens/focus (active-point)", 12, 5, fallbackReq, retryOnConnectionFailure = false) { _, bodyStr ->
                     parseFocusResult(bodyStr)
                 }
                 if (!focused) error("相机未合焦 (focused=false)，请确认机身已处于 Live View 且对焦拨杆在 AF")
@@ -689,19 +782,19 @@ class PentaxK1ApiClient(
      * "快门已释放" when the camera actually refused to take a photo!
      */
     suspend fun triggerShutter(afEnabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val afVal = if (afEnabled) "on" else "off"
             val req = Request.Builder()
                 .url("$baseUrl/v1/camera/shoot")
                 .post(FormBody.Builder().add("af", afVal).build())
                 .build()
 
-            val primary = runCatching {
-                executeLogged("POST", "/v1/camera/shoot (af=$afVal)", 20, 5, req) { _, bodyStr ->
+            val primary = runCatchingCancellable {
+                executeLogged("POST", "/v1/camera/shoot (af=$afVal)", 20, 5, req, retryOnConnectionFailure = false) { _, bodyStr ->
                     validateShootBody(bodyStr, afEnabled)
                 }
             }
-            if (primary.isSuccess) return@runCatching
+            if (primary.isSuccess) return@runCatchingCancellable
 
             // Some K-1 firmware states reject `af=off` with errCode 400; retry once with empty POST body
             val primaryMsg = primary.exceptionOrNull()?.message.orEmpty()
@@ -710,10 +803,10 @@ class PentaxK1ApiClient(
                     .url("$baseUrl/v1/camera/shoot")
                     .post(FormBody.Builder().build())
                     .build()
-                executeLogged("POST", "/v1/camera/shoot (default-fallback)", 20, 5, emptyReq) { _, bodyStr ->
+                executeLogged("POST", "/v1/camera/shoot (default-fallback)", 20, 5, emptyReq, retryOnConnectionFailure = false) { _, bodyStr ->
                     validateShootBody(bodyStr, afEnabled = false)
                 }
-                return@runCatching
+                return@runCatchingCancellable
             }
 
             throw (primary.exceptionOrNull() ?: IllegalStateException("相机命令执行失败"))
@@ -737,22 +830,22 @@ class PentaxK1ApiClient(
     }
 
     suspend fun startBulbExposure(): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder()
                 .url("$baseUrl/v1/camera/shoot/start")
                 .post(FormBody.Builder().add("af", "off").build())
                 .build()
-            executeLogged("POST", "/v1/camera/shoot/start", 15, 5, req) { _, _ -> Unit }
+            executeLogged("POST", "/v1/camera/shoot/start", 15, 5, req, retryOnConnectionFailure = false) { _, _ -> Unit }
         }
     }
 
     suspend fun finishBulbExposure(): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder()
                 .url("$baseUrl/v1/camera/shoot/finish")
                 .post(FormBody.Builder().build())
                 .build()
-            executeLogged("POST", "/v1/camera/shoot/finish", 15, 5, req) { _, _ -> Unit }
+            executeLogged("POST", "/v1/camera/shoot/finish", 15, 5, req, retryOnConnectionFailure = false) { _, _ -> Unit }
         }
     }
 
@@ -781,6 +874,11 @@ class PentaxK1ApiClient(
                 if (!currentCoroutineContext().isActive) return@withContext
                 val socket = wifiBinder.getSocketFactory().createSocket()
                 activeLiveViewSocket = socket
+                val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) {
+                        try { socket.close() } catch (_: Exception) {}
+                    }
+                }
                 var totalBytesRead = 0L
                 var decodedFrames = 0
 
@@ -832,6 +930,7 @@ class PentaxK1ApiClient(
 
                     if (statusCode !in 200..299) {
                         val bodySnippet = ByteArray(256).let { buf ->
+                            try { socket.soTimeout = 1_500 } catch (_: Exception) {}
                             val n = try { rawIn.read(buf) } catch (_: Exception) { -1 }
                             if (n > 0) String(buf, 0, n, Charsets.UTF_8).trim() else ""
                         }
@@ -848,9 +947,11 @@ class PentaxK1ApiClient(
                         return@withContext
                     }
 
-                    // Guard against HTTP 200 JSON error body instead of MJPEG stream!
-                    if (contentType.contains("json", ignoreCase = true)) {
-                        val bodySnippet = ByteArray(256).let { buf ->
+                    // Guard against HTTP 200 JSON error body or empty Content-Length=0 instead of MJPEG stream!
+                    val respContentLen = headers["content-length"]?.toLongOrNull() ?: -1L
+                    if (contentType.contains("json", ignoreCase = true) || respContentLen == 0L) {
+                        val bodySnippet = if (respContentLen == 0L) "Content-Length=0" else ByteArray(256).let { buf ->
+                            try { socket.soTimeout = 1_500 } catch (_: Exception) {}
                             val n = try { rawIn.read(buf) } catch (_: Exception) { -1 }
                             if (n > 0) String(buf, 0, n, Charsets.UTF_8).trim() else ""
                         }
@@ -915,19 +1016,23 @@ class PentaxK1ApiClient(
                     onError("实时取景中断 ($endpoint): $msg（如刚重连或机身开启了「构图微调」，请关闭后重试）")
                     return@withContext
                 } finally {
+                    cancelHandle?.dispose()
                     if (activeLiveViewSocket === socket) activeLiveViewSocket = null
                     try { socket.close() } catch (_: Exception) {}
                 }
             }
         }
 
-    private fun readAsciiLine(input: InputStream): String? {
+    private fun readAsciiLine(input: InputStream, maxChars: Int = 8192): String? {
         val sb = StringBuilder(64)
         var b = input.read()
         if (b == -1) return null
         while (b != -1) {
             if (b == '\n'.code) break
-            if (b != '\r'.code) sb.append(b.toChar())
+            if (b != '\r'.code) {
+                if (sb.length >= maxChars) throw EOFException("HTTP header line too long")
+                sb.append(b.toChar())
+            }
             b = input.read()
         }
         return sb.toString()
@@ -1066,6 +1171,9 @@ class PentaxK1ApiClient(
     private class ChunkedHttpInputStream(private val raw: InputStream) : InputStream() {
         private var chunkRemaining = 0
         private var eof = false
+        @Volatile
+        var completedCleanly: Boolean = false
+            private set
 
         private fun nextChunk(): Boolean {
             if (eof) return false
@@ -1073,29 +1181,53 @@ class PentaxK1ApiClient(
             while (true) {
                 val sb = StringBuilder(16)
                 var b = raw.read()
-                if (b == -1) { eof = true; return false }
+                if (b == -1) {
+                    eof = true
+                    throw EOFException("Premature EOF before next HTTP chunk")
+                }
                 while (b != -1 && b != '\n'.code) {
-                    if (b != '\r'.code) sb.append(b.toChar())
+                    if (b != '\r'.code) {
+                        if (sb.length >= 4096) throw EOFException("Chunk header line too long")
+                        sb.append(b.toChar())
+                    }
                     b = raw.read()
                 }
                 line = sb.toString().substringBefore(';').trim()
                 if (line.isNotEmpty()) break
-                if (b == -1) { eof = true; return false }
+                if (b == -1) {
+                    eof = true
+                    throw EOFException("Premature EOF before chunk size")
+                }
+            }
+            if (line.startsWith("-") || line.startsWith("+")) {
+                throw EOFException("Invalid negative/signed chunk size: $line")
             }
             val size = line.toIntOrNull(16) ?: throw EOFException("Invalid chunk size: $line")
-            if (size <= 0) {
+            if (size == 0) {
                 // Drain optional HTTP trailer lines and terminating CRLF so keep-alive socket stays clean!
+                var sawTerminator = false
                 while (true) {
                     val tsb = StringBuilder(8)
                     var tb = raw.read()
                     if (tb == -1) break
                     while (tb != -1 && tb != '\n'.code) {
-                        if (tb != '\r'.code) tsb.append(tb.toChar())
+                        if (tb != '\r'.code) {
+                            if (tsb.length >= 4096) throw EOFException("Chunk trailer line too long")
+                            tsb.append(tb.toChar())
+                        }
                         tb = raw.read()
                     }
-                    if (tsb.isEmpty()) break
+                    if (tsb.isEmpty() && tb == '\n'.code) {
+                        sawTerminator = true
+                        break
+                    }
+                    if (tb == -1) break
                 }
                 eof = true
+                if (!sawTerminator) {
+                    throw EOFException("Truncated HTTP chunked trailer")
+                }
+                completedCleanly = true
                 return false
             }
             chunkRemaining = size
@@ -1106,7 +1238,10 @@ class PentaxK1ApiClient(
             if (eof) return -1
             if (chunkRemaining == 0 && !nextChunk()) return -1
             val b = raw.read()
-            if (b == -1) { eof = true; return -1 }
+            if (b == -1) {
+                eof = true
+                throw EOFException("Premature EOF inside HTTP chunk ($chunkRemaining B remaining)")
+            }
             chunkRemaining--
             return b
         }
@@ -1117,7 +1252,10 @@ class PentaxK1ApiClient(
             if (chunkRemaining == 0 && !nextChunk()) return -1
             val toRead = minOf(len, chunkRemaining)
             val n = raw.read(b, off, toRead)
-            if (n == -1) { eof = true; return -1 }
+            if (n == -1) {
+                eof = true
+                throw EOFException("Premature EOF inside HTTP chunk ($chunkRemaining B remaining)")
+            }
             chunkRemaining -= n
             return n
         }
@@ -1138,71 +1276,76 @@ class PentaxK1ApiClient(
             .pingInterval(15, TimeUnit.SECONDS)
             .build()
 
-        activeWebSocket = wsClient.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                ApiDebugLogger.record("WS", "/v1/changes", response.code, 0, "connected")
-            }
+        synchronized(wsLock) {
+            val ws = wsClient.newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (activeWebSocket.get() !== webSocket) return
+                    ApiDebugLogger.record("WS", "/v1/changes", response.code, 0, "connected")
+                }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                ApiDebugLogger.record("WS", "/v1/changes", 200, 0, text)
-                try {
-                    val json = JSONObject(text)
-                    // 1. Check direct or nested dir+file photo payload
-                    val photoObj = when {
-                        json.has("dir") && json.has("file") -> json
-                        json.optJSONObject("photo") != null -> json.optJSONObject("photo")
-                        json.optJSONObject("image") != null -> json.optJSONObject("image")
-                        json.optJSONObject("latest") != null -> json.optJSONObject("latest")
-                        else -> null
-                    }
-                    val dir = photoObj?.optString("dir", "").orEmpty()
-                    val file = photoObj?.optString("file", "").orEmpty()
-                    if (dir.isNotBlank() && file.isNotBlank()) {
-                        val storageName = photoObj?.optString("storage", json.optString("storage", "sd1")).orEmpty()
-                        val slot = if (storageName.contains("2")) StorageSlot.SD2 else StorageSlot.SD1
-                        onNewPhoto(dir, file, slot)
-                        return
-                    }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (activeWebSocket.get() !== webSocket) return
+                    ApiDebugLogger.record("WS", "/v1/changes", 200, 0, text)
+                    try {
+                        val json = JSONObject(text)
+                        // 1. Check direct or nested dir+file photo payload
+                        val photoObj = when {
+                            json.has("dir") && json.has("file") -> json
+                            json.optJSONObject("photo") != null -> json.optJSONObject("photo")
+                            json.optJSONObject("image") != null -> json.optJSONObject("image")
+                            json.optJSONObject("latest") != null -> json.optJSONObject("latest")
+                            else -> null
+                        }
+                        val dir = photoObj?.optCleanString("dir", "").orEmpty()
+                        val file = photoObj?.optCleanString("file", "").orEmpty()
+                        if (dir.isNotBlank() && file.isNotBlank()) {
+                            val storageName = photoObj?.optCleanString("storage", json.optCleanString("storage", "sd1")).orEmpty()
+                            val slot = if (storageName.contains("2")) StorageSlot.SD2 else StorageSlot.SD1
+                            onNewPhoto(dir, file, slot)
+                            return
+                        }
 
-                    // 2. Pentax K-1 often emits storage/remain/captured deltas instead of dir+file when shutter fires
-                    val lower = text.lowercase(Locale.US)
-                    val looksLikeCapture = json.has("storages") ||
-                        json.has("remain") ||
-                        json.has("captured") ||
-                        json.has("dirs") ||
-                        lower.contains("storage") ||
-                        lower.contains("capture") ||
-                        lower.contains("photo")
-                    if (looksLikeCapture) {
+                        // 2. Pentax K-1 often emits storage/remain/captured deltas instead of dir+file when shutter fires
+                        val lower = text.lowercase(Locale.US)
+                        val looksLikeCapture = json.has("storages") ||
+                            json.has("remain") ||
+                            json.has("captured") ||
+                            json.has("dirs") ||
+                            lower.contains("storage") ||
+                            lower.contains("capture") ||
+                            lower.contains("photo")
+                        if (looksLikeCapture) {
+                            onCaptureOrStorageChanged()
+                        } else {
+                            onStateChanged()
+                        }
+                    } catch (_: Exception) {
                         onCaptureOrStorageChanged()
-                    } else {
-                        onStateChanged()
                     }
-                } catch (_: Exception) {
-                    onCaptureOrStorageChanged()
                 }
-            }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (activeWebSocket === webSocket) {
-                    activeWebSocket = null
-                    onDisconnected()
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (activeWebSocket.compareAndSet(webSocket, null)) {
+                        onDisconnected()
+                    }
                 }
-            }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                ApiDebugLogger.record("WS", "/v1/changes", response?.code ?: 0, 0, t.localizedMessage ?: "ws error")
-                if (activeWebSocket === webSocket) {
-                    activeWebSocket = null
-                    onDisconnected()
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    ApiDebugLogger.record("WS", "/v1/changes", response?.code ?: 0, 0, t.localizedMessage ?: "ws error")
+                    if (activeWebSocket.compareAndSet(webSocket, null)) {
+                        onDisconnected()
+                    }
                 }
-            }
-        })
+            })
+            activeWebSocket.set(ws)
+        }
     }
 
     fun stopChangesListener() {
-        try { activeWebSocket?.close(1000, "Stopped") } catch (_: Exception) {}
-        activeWebSocket = null
+        val prev = synchronized(wsLock) {
+            activeWebSocket.getAndSet(null)
+        }
+        try { prev?.close(1000, "Stopped") } catch (_: Exception) {}
     }
 
     private fun JSONArray?.toStringList(fallback: List<String>): List<String> {

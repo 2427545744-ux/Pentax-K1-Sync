@@ -1,5 +1,6 @@
 package com.pentax.k1sync.util
 
+import com.pentax.k1sync.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,7 +62,7 @@ object ApiDebugLogger {
         val list = _entries.value
         if (list.isEmpty()) return "=== Pentax Lab Protocol Log (空) ==="
         return buildString {
-            appendLine("=== Pentax Lab v8.1.3 Protocol Log (${list.size} entries) ===")
+            appendLine("=== Pentax Lab v${BuildConfig.VERSION_NAME} Protocol Log (${list.size} entries) ===")
             list.forEach { e ->
                 val statusStr = if (e.statusCode > 0) "HTTP ${e.statusCode}" else "ERR"
                 appendLine("[${e.time}] ${e.method} ${e.path} -> $statusStr (${e.elapsedMs}ms) | ${e.detail}")

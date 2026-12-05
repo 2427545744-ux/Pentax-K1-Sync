@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +44,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,10 +86,10 @@ internal fun PsColorGradingPanel(
     onJumpToDarkroom: () -> Unit = {}
 ) {
     val pt = state.postTone
-    var activeSubTab by remember { mutableStateOf(PsSubTab.BASIC) }
-    var activeCbZone by remember { mutableStateOf(ColorBalanceZone.SHADOWS) }
-    var activeCurveChannel by remember { mutableStateOf(CurveChannel.LUMA) }
-    var showBlendLayerAdvanced by remember { mutableStateOf(false) }
+    var activeSubTab by rememberSaveable { mutableStateOf(PsSubTab.BASIC) }
+    var activeCbZone by rememberSaveable { mutableStateOf(ColorBalanceZone.SHADOWS) }
+    var activeCurveChannel by rememberSaveable { mutableStateOf(CurveChannel.LUMA) }
+    var showBlendLayerAdvanced by rememberSaveable { mutableStateOf(false) }
 
     val basicModified = pt.hasWhiteBalance || pt.hasToneAdjust || abs(pt.dehaze) >= 0.01f || pt.colorDensity >= 0.01f || abs(pt.vibrance) >= 0.01f || abs(pt.saturation) >= 0.01f
     val curveModified = pt.hasToneCurve
@@ -648,6 +650,14 @@ private fun ToneCurveEditorCanvas(
     var activeNode by remember { mutableIntStateOf(-1) }
     val lut = remember(points) { PostDarkroomAdjuster.buildCurveLut256(points) }
 
+    val density = LocalDensity.current
+    val padPx = with(density) { 8.dp.toPx() }
+    val nodeRadiusPx = with(density) { 5.dp.toPx() }
+    val dragRadiusPx = with(density) { 7.dp.toPx() }
+    val curveStrokePx = with(density) { 2.dp.toPx() }
+    val nodeStrokePx = with(density) { 1.5.dp.toPx() }
+    val dragStrokePx = with(density) { 2.dp.toPx() }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -661,12 +671,11 @@ private fun ToneCurveEditorCanvas(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(152.dp)
-                .pointerInput(Unit) {
+                .pointerInput(padPx) {
                     detectTapGestures(
                         onDoubleTap = { tap ->
-                            val pad = 10f
-                            val gw = (size.width.toFloat() - pad * 2f).coerceAtLeast(1f)
-                            val idx = ((((tap.x - pad) / gw).coerceIn(0f, 1f)) * 4f + 0.5f).toInt().coerceIn(0, 4)
+                            val gw = (size.width.toFloat() - padPx * 2f).coerceAtLeast(1f)
+                            val idx = ((((tap.x - padPx) / gw).coerceIn(0f, 1f)) * 4f + 0.5f).toInt().coerceIn(0, 4)
                             val next = latestPoints.toMutableList()
                             if (idx in next.indices) {
                                 next[idx] = PostToneConfig.DEFAULT_CURVE[idx]
@@ -675,12 +684,11 @@ private fun ToneCurveEditorCanvas(
                         }
                     )
                 }
-                .pointerInput(Unit) {
+                .pointerInput(padPx) {
                     detectDragGestures(
                         onDragStart = { start ->
-                            val pad = 10f
-                            val gw = (size.width.toFloat() - pad * 2f).coerceAtLeast(1f)
-                            activeNode = ((((start.x - pad) / gw).coerceIn(0f, 1f)) * 4f + 0.5f).toInt().coerceIn(0, 4)
+                            val gw = (size.width.toFloat() - padPx * 2f).coerceAtLeast(1f)
+                            activeNode = ((((start.x - padPx) / gw).coerceIn(0f, 1f)) * 4f + 0.5f).toInt().coerceIn(0, 4)
                         },
                         onDragEnd = { activeNode = -1 },
                         onDragCancel = { activeNode = -1 },
@@ -688,9 +696,8 @@ private fun ToneCurveEditorCanvas(
                             change.consume()
                             val idx = activeNode
                             if (idx in 0..4) {
-                                val pad = 10f
-                                val gh = (size.height.toFloat() - pad * 2f).coerceAtLeast(1f)
-                                val newY = (1f - ((change.position.y - pad) / gh)).coerceIn(0f, 1f)
+                                val gh = (size.height.toFloat() - padPx * 2f).coerceAtLeast(1f)
+                                val newY = (1f - ((change.position.y - padPx) / gh)).coerceIn(0f, 1f)
                                 val next = latestPoints.toMutableList()
                                 if (idx in next.indices) {
                                     next[idx] = newY
@@ -701,7 +708,7 @@ private fun ToneCurveEditorCanvas(
                     )
                 }
         ) {
-            val pad = 10f
+            val pad = padPx
             val gw = (size.width - pad * 2f).coerceAtLeast(1f)
             val gh = (size.height - pad * 2f).coerceAtLeast(1f)
 
@@ -722,18 +729,19 @@ private fun ToneCurveEditorCanvas(
                     if (i == 0) moveTo(x, y) else lineTo(x, y)
                 }
             }
-            drawPath(path, color = curveColor, style = Stroke(width = 3.0f, cap = StrokeCap.Round))
+            drawPath(path, color = curveColor, style = Stroke(width = curveStrokePx, cap = StrokeCap.Round))
 
             for (i in 0..4) {
                 val cx = pad + gw * (i / 4f)
                 val cy = pad + gh * (1f - points.getOrElse(i) { PostToneConfig.DEFAULT_CURVE[i] })
                 val isDragging = (i == activeNode)
-                drawCircle(Color(0xFF0B0B0D), radius = if (isDragging) 11f else 8f, center = Offset(cx, cy))
+                val rad = if (isDragging) dragRadiusPx else nodeRadiusPx
+                drawCircle(Color(0xFF0B0B0D), radius = rad, center = Offset(cx, cy))
                 drawCircle(
                     color = if (isDragging) PentaxGreen else curveColor,
-                    radius = if (isDragging) 11f else 8f,
+                    radius = rad,
                     center = Offset(cx, cy),
-                    style = Stroke(width = if (isDragging) 3f else 2.2f)
+                    style = Stroke(width = if (isDragging) dragStrokePx else nodeStrokePx)
                 )
             }
         }

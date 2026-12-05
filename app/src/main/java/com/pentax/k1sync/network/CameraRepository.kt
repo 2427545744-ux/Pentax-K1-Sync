@@ -98,12 +98,12 @@ class CameraRepository(
 
     fun getCachedPreview(photo: CameraPhoto): Bitmap? {
         val key = "${if (isMockMode) "mock" else "real"}_${photo.uniqueId}_view"
-        return previewCache.get(key)
+        return previewCache.get(key)?.takeIf { !it.isRecycled }
     }
 
     suspend fun loadPreviewWithExif(photo: CameraPhoto): Result<Pair<Bitmap, PhotoExif?>> {
         val key = "${if (isMockMode) "mock" else "real"}_${photo.uniqueId}_view"
-        previewCache.get(key)?.let { cached ->
+        previewCache.get(key)?.takeIf { !it.isRecycled }?.let { cached ->
             return Result.success(cached to photo.exif)
         }
 

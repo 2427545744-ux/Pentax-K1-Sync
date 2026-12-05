@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +64,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,6 +86,7 @@ import com.pentax.k1sync.ui.theme.SubtleDivider
 import com.pentax.k1sync.ui.theme.WarmAmber
 import com.pentax.k1sync.viewmodel.MainViewModel
 import kotlin.math.abs
+import kotlin.math.hypot
 
 @Composable
 fun PhotoDetailOverlay(viewModel: MainViewModel) {
@@ -136,6 +139,7 @@ fun PhotoDetailOverlay(viewModel: MainViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianBg)
+            .pointerInput(Unit) {}
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
@@ -262,10 +266,11 @@ fun PhotoDetailOverlay(viewModel: MainViewModel) {
                     }
             ) { pageIndex ->
                 val pagePhoto = photos[pageIndex]
-                val pageBmp = previewBitmaps[pagePhoto.uniqueId] ?: thumbnails[pagePhoto.uniqueId]
+                val pageBmp = (previewBitmaps[pagePhoto.uniqueId] ?: thumbnails[pagePhoto.uniqueId])?.takeIf { !it.isRecycled }
                 val pageLoading = loadingIds.contains(pagePhoto.uniqueId)
 
                 ZoomablePagerPhotoItem(
+                    photoKey = pagePhoto.uniqueId,
                     bitmap = pageBmp,
                     contentDesc = pagePhoto.file,
                     isLoading = pageLoading,
@@ -412,6 +417,7 @@ fun PhotoDetailOverlay(viewModel: MainViewModel) {
 
 @Composable
 private fun ZoomablePagerPhotoItem(
+    photoKey: String,
     bitmap: android.graphics.Bitmap?,
     contentDesc: String,
     isLoading: Boolean,
@@ -420,41 +426,56 @@ private fun ZoomablePagerPhotoItem(
     onDismissDrag: (Float) -> Unit,
     onDismissTriggered: () -> Unit
 ) {
-    var scale by remember(contentDesc) { mutableFloatStateOf(1f) }
-    var offset by remember(contentDesc) { mutableStateOf(Offset.Zero) }
+    var scale by remember(photoKey) { mutableFloatStateOf(1f) }
+    var offset by remember(photoKey) { mutableStateOf(Offset.Zero) }
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val latestBitmap by rememberUpdatedState(bitmap)
+    val latestOnZoomChanged by rememberUpdatedState(onZoomChanged)
+    val latestOnSingleTap by rememberUpdatedState(onSingleTap)
+    val latestOnDismissDrag by rememberUpdatedState(onDismissDrag)
+    val latestOnDismissTriggered by rememberUpdatedState(onDismissTriggered)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .clipToBounds()
-            .pointerInput(contentDesc) {
+            .pointerInput(photoKey) {
                 detectTapGestures(
-                    onTap = { onSingleTap() },
+                    onTap = { latestOnSingleTap() },
                     onDoubleTap = {
+                        if (latestBitmap == null) return@detectTapGestures
                         if (scale > 1.1f) {
-                            scale = 1f; offset = Offset.Zero; onZoomChanged(false)
+                            scale = 1f; offset = Offset.Zero; latestOnZoomChanged(false)
                         } else {
-                            scale = 2.6f; onZoomChanged(true)
+                            scale = 2.6f; latestOnZoomChanged(true)
                         }
                     }
                 )
             }
-            .pointerInput(contentDesc) {
+            .pointerInput(photoKey, touchSlop) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     var totalVerticalDrag = 0f
                     var verticalDismissActive = false
+                    var accumX = 0f
+                    var accumY = 0f
+                    var panSlopCrossed = false
 
                     do {
                         val event = awaitPointerEvent()
                         val pressedCount = event.changes.count { it.pressed }
 
                         if (pressedCount >= 2) {
+                            if (verticalDismissActive) {
+                                verticalDismissActive = false
+                                totalVerticalDrag = 0f
+                                latestOnDismissDrag(0f)
+                            }
                             val zoomChange = event.calculateZoom()
                             val panChange = event.calculatePan()
                             val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
                             scale = nextScale
-                            onZoomChanged(nextScale > 1.02f)
+                            latestOnZoomChanged(nextScale > 1.02f)
                             offset = if (nextScale > 1.02f) {
                                 val maxX = size.width * (nextScale - 1f) / 2f
                                 val maxY = size.height * (nextScale - 1f) / 2f
@@ -466,36 +487,48 @@ private fun ZoomablePagerPhotoItem(
                             event.changes.forEach { it.consume() }
                         } else if (pressedCount == 1 && scale > 1.02f) {
                             val panChange = event.calculatePan()
-                            val maxX = size.width * (scale - 1f) / 2f
-                            val maxY = size.height * (scale - 1f) / 2f
-                            offset = Offset(
-                                (offset.x + panChange.x).coerceIn(-maxX, maxX),
-                                (offset.y + panChange.y).coerceIn(-maxY, maxY)
-                            )
-                            event.changes.forEach { it.consume() }
+                            accumX += panChange.x
+                            accumY += panChange.y
+                            if (!panSlopCrossed && hypot(accumX, accumY) > touchSlop) {
+                                panSlopCrossed = true
+                            }
+                            if (panSlopCrossed) {
+                                val maxX = size.width * (scale - 1f) / 2f
+                                val maxY = size.height * (scale - 1f) / 2f
+                                offset = Offset(
+                                    (offset.x + panChange.x).coerceIn(-maxX, maxX),
+                                    (offset.y + panChange.y).coerceIn(-maxY, maxY)
+                                )
+                                event.changes.forEach { it.consume() }
+                            }
                         } else if (pressedCount == 1 && scale <= 1.02f) {
                             val pan = event.calculatePan()
-                            if (!verticalDismissActive && pan.y > 14f && abs(pan.y) > abs(pan.x) * 1.6f) {
+                            accumX += pan.x
+                            accumY += pan.y
+                            if (!verticalDismissActive && accumY > touchSlop * 1.2f && accumY > abs(accumX) * 1.5f) {
                                 verticalDismissActive = true
+                                totalVerticalDrag = accumY.coerceAtLeast(0f)
+                            } else if (verticalDismissActive) {
+                                totalVerticalDrag = (totalVerticalDrag + pan.y).coerceAtLeast(0f)
                             }
                             if (verticalDismissActive) {
-                                totalVerticalDrag = (totalVerticalDrag + pan.y).coerceAtLeast(0f)
-                                onDismissDrag(totalVerticalDrag)
+                                latestOnDismissDrag(totalVerticalDrag)
                                 event.changes.forEach { it.consume() }
                             }
                         }
                     } while (event.changes.any { it.pressed })
 
                     if (verticalDismissActive) {
-                        if (totalVerticalDrag > 140f) onDismissTriggered() else onDismissDrag(0f)
+                        if (totalVerticalDrag > 140f) latestOnDismissTriggered() else latestOnDismissDrag(0f)
                     }
                 }
             },
         contentAlignment = Alignment.Center
     ) {
-        if (bitmap != null) {
+        val safeBmp = bitmap?.takeIf { !it.isRecycled }
+        if (safeBmp != null) {
             Image(
-                bitmap = bitmap.asImageBitmap(),
+                bitmap = safeBmp.asImageBitmap(),
                 contentDescription = contentDesc,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier

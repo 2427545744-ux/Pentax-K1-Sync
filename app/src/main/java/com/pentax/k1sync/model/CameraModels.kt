@@ -1,6 +1,7 @@
 package com.pentax.k1sync.model
 
 import java.util.Calendar
+import java.util.Locale
 
 enum class StorageSlot(val apiName: String, val displayName: String) {
     SD1("sd1", "SD1"),
@@ -67,9 +68,14 @@ data class PhotoExif(
             parts += if (uppercaseF) "F$clean" else "f/$clean"
         }
         if (shutterSpeed.isNotBlank()) {
-            val clean = if (shutterSpeed.startsWith("1.") && !shutterSpeed.contains("/")) {
-                "1/${shutterSpeed.removePrefix("1.")}"
-            } else shutterSpeed
+            val clean = shutterSpeed.trim().let { raw ->
+                val suffix = raw.removePrefix("1.")
+                if (raw.startsWith("1.") && !raw.contains("/") && !raw.endsWith("s", ignoreCase = true) &&
+                    suffix.length >= 2 && suffix.all { it.isDigit() }
+                ) {
+                    "1/$suffix"
+                } else raw
+            }
             parts += if (clean.endsWith("s", ignoreCase = true)) clean else "${clean}s"
         }
         if (iso.isNotBlank()) {
@@ -200,7 +206,7 @@ data class ShootingParams(
                         den == 1 -> "${num}s"
                         else -> {
                             val sec = num.toDouble() / den.toDouble()
-                            if (sec >= 1.0 && sec % 1.0 == 0.0) "${sec.toInt()}s" else "${"%.1f".format(sec)}s"
+                            if (sec >= 1.0 && sec % 1.0 == 0.0) "${sec.toInt()}s" else String.format(Locale.US, "%.1fs", sec)
                         }
                     }
                 }
@@ -251,7 +257,7 @@ data class TransferTask(
     fun formatSpeedAndEta(): String {
         if (speedBytesPerSec <= 0L) return ""
         val mbps = speedBytesPerSec / (1024.0 * 1024.0)
-        val speedStr = if (mbps >= 0.1) "${"%.1f".format(mbps)} MB/s" else "${speedBytesPerSec / 1024} KB/s"
+        val speedStr = if (mbps >= 0.1) String.format(Locale.US, "%.1f MB/s", mbps) else "${speedBytesPerSec / 1024} KB/s"
         val remain = (totalBytes - bytesRead).coerceAtLeast(0L)
         return if (totalBytes > 0L && remain > 0L) {
             val etaSec = (remain / speedBytesPerSec).coerceAtLeast(1L)
@@ -306,8 +312,17 @@ data class HistogramData(
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is HistogramData) return false
-        return luma.contentEquals(other.luma)
+        return luma.contentEquals(other.luma) &&
+            red.contentEquals(other.red) &&
+            green.contentEquals(other.green) &&
+            blue.contentEquals(other.blue)
     }
 
-    override fun hashCode(): Int = luma.contentHashCode()
+    override fun hashCode(): Int {
+        var result = luma.contentHashCode()
+        result = 31 * result + red.contentHashCode()
+        result = 31 * result + green.contentHashCode()
+        result = 31 * result + blue.contentHashCode()
+        return result
+    }
 }

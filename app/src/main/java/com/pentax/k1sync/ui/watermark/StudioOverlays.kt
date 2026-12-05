@@ -118,6 +118,7 @@ fun FilmStockCatalogOverlay(viewModel: MainViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianBg)
+            .pointerInput(Unit) {}
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
@@ -226,6 +227,7 @@ internal fun InteractiveCropStage(
     onPanZoomChanged: (zoom: Float, panX: Float, panY: Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (bitmap.isRecycled) return
     val latestCfg by rememberUpdatedState(cropConfig)
     val latestCallback by rememberUpdatedState(onPanZoomChanged)
 
@@ -242,7 +244,7 @@ internal fun InteractiveCropStage(
         val g = remember(bitmap.width, bitmap.height, cropConfig) {
             ImageCropStraighten.computeGeometry(bitmap.width, bitmap.height, cropConfig)
         }
-        val cropRatio = (g.cropW / g.cropH.coerceAtLeast(1f)).coerceIn(0.2f, 5f)
+        val cropRatio = (g.cropW / g.cropH.coerceAtLeast(1f)).coerceAtLeast(0.05f)
         val availW = stageW * 0.84f
         val availH = stageH * 0.84f
         val (frameW, frameH) = if (availW / availH > cropRatio) {
@@ -374,7 +376,7 @@ internal fun InteractiveCropStage(
 @Composable
 fun WatermarkFullscreenOverlay(viewModel: MainViewModel) {
     val state by viewModel.watermarkState.collectAsState()
-    val previewBmp = state.previewBitmap
+    val previewBmp = state.previewBitmap?.takeIf { !it.isRecycled }
     if (!state.fullscreenPreview || previewBmp == null) return
 
     BackHandler { viewModel.setWatermarkFullscreen(false) }
@@ -385,16 +387,19 @@ fun WatermarkFullscreenOverlay(viewModel: MainViewModel) {
     var splitWiperMode by remember(state.fullscreenPreview) { mutableStateOf(false) }
     var splitFraction by remember(state.fullscreenPreview) { mutableFloatStateOf(0.5f) }
 
-    val gradedBitmap = state.fullscreenHighResBitmap ?: previewBmp
-    val originalBitmap = state.sourceBitmap
-    val wiperBeforeBmp = state.croppedOriginalBitmap ?: originalBitmap
-    val wiperAfterBmp = state.fullscreenHighResNoWmBitmap ?: state.gradedNoWatermarkBitmap ?: gradedBitmap
+    val gradedBitmap = state.fullscreenHighResBitmap?.takeIf { !it.isRecycled } ?: previewBmp
+    val originalBitmap = (state.croppedOriginalBitmap ?: state.sourceBitmap)?.takeIf { !it.isRecycled }
+    val wiperBeforeBmp = originalBitmap
+    val wiperAfterBmp = state.fullscreenHighResNoWmBitmap?.takeIf { !it.isRecycled }
+        ?: state.gradedNoWatermarkBitmap?.takeIf { !it.isRecycled }
+        ?: gradedBitmap
     val activeBitmap = if (holdCompareOriginal && originalBitmap != null) originalBitmap else gradedBitmap
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .pointerInput(Unit) {}
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
@@ -550,7 +555,7 @@ fun WatermarkFullscreenOverlay(viewModel: MainViewModel) {
                             }
                         }
                 )
-                Canvas(modifier = Modifier.fillMaxSize()) {
+                Canvas(modifier = Modifier.fillMaxSize().padding(6.dp)) {
                     val x = size.width * splitFraction
                     drawLine(Color.White, Offset(x, 0f), Offset(x, size.height), strokeWidth = 2.5f)
                     drawCircle(Color(0xDD0B0B0D), radius = 22f, center = Offset(x, size.height * 0.5f))
@@ -649,6 +654,7 @@ internal fun StudioCameraPickerOverlay(
 
     val allPhotos by viewModel.studioPickerPhotos.collectAsState()
     val thumbnails by viewModel.thumbnails.collectAsState()
+    val hasActiveTransfer by viewModel.hasActiveTransfer.collectAsState()
     var starredOnly by remember(mode) { mutableStateOf(false) }
     var selectedBatchIds by remember(mode) { mutableStateOf(emptySet<String>()) }
 
@@ -659,6 +665,10 @@ internal fun StudioCameraPickerOverlay(
             allPhotos
         }
         if (starredOnly) byType.filter { it.isStarred } else byType
+    }
+    val visibleSelectedIds = remember(selectedBatchIds, filteredPhotos) {
+        val vis = filteredPhotos.mapTo(HashSet(filteredPhotos.size)) { it.uniqueId }
+        selectedBatchIds.filterTo(LinkedHashSet()) { vis.contains(it) }
     }
 
     val titleText = when (mode) {
@@ -678,6 +688,7 @@ internal fun StudioCameraPickerOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianBg)
+            .pointerInput(Unit) {}
     ) {
         Row(
             modifier = Modifier
@@ -690,7 +701,7 @@ internal fun StudioCameraPickerOverlay(
             Column(modifier = Modifier.weight(1f)) {
                 Text(titleText, color = InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = if (mode == StudioCameraPickerMode.BATCH_MULTI) "已选 ${selectedBatchIds.size} 张 · 共 ${filteredPhotos.size} 张可选"
+                    text = if (mode == StudioCameraPickerMode.BATCH_MULTI) "已选 ${visibleSelectedIds.size} 张 · 共 ${filteredPhotos.size} 张可选"
                     else "点击照片直接载入暗房 · 共 ${filteredPhotos.size} 张",
                     color = InkSecondary,
                     fontSize = 10.sp,
@@ -757,16 +768,17 @@ internal fun StudioCameraPickerOverlay(
                 }
             }
             if (mode == StudioCameraPickerMode.BATCH_MULTI && filteredPhotos.isNotEmpty()) {
+                val allVisibleSelected = visibleSelectedIds.size == filteredPhotos.size
                 Text(
-                    text = if (selectedBatchIds.size == filteredPhotos.size) "取消全选" else "全选 (${filteredPhotos.size})",
+                    text = if (allVisibleSelected) "取消全选" else "全选 (${filteredPhotos.size})",
                     color = PentaxGreen,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.clickable {
-                        selectedBatchIds = if (selectedBatchIds.size == filteredPhotos.size) {
-                            emptySet()
+                        selectedBatchIds = if (allVisibleSelected) {
+                            selectedBatchIds - filteredPhotos.map { it.uniqueId }.toSet()
                         } else {
-                            filteredPhotos.map { it.uniqueId }.toSet()
+                            selectedBatchIds + filteredPhotos.map { it.uniqueId }
                         }
                     }
                 )
@@ -798,11 +810,12 @@ internal fun StudioCameraPickerOverlay(
                 modifier = Modifier.weight(1f).fillMaxWidth()
             ) {
                 gridItems(filteredPhotos, key = { it.uniqueId }) { photo ->
-                    val bmp = thumbnails[photo.uniqueId]
-                        ?: photo.companionRaw?.let { thumbnails[it.uniqueId] }
-                    val isSelected = selectedBatchIds.contains(photo.uniqueId)
-                    LaunchedEffect(photo.uniqueId, starredOnly, mode) {
-                        if (bmp == null) viewModel.requestThumbnail(photo)
+                    val bmp = (thumbnails[photo.uniqueId]
+                        ?: photo.companionRaw?.let { thumbnails[it.uniqueId] })
+                        ?.takeIf { !it.isRecycled }
+                    val isSelected = visibleSelectedIds.contains(photo.uniqueId)
+                    LaunchedEffect(photo.uniqueId, starredOnly, mode, hasActiveTransfer) {
+                        if (bmp == null && !hasActiveTransfer) viewModel.requestThumbnail(photo)
                     }
                     Box(
                         modifier = Modifier
@@ -916,20 +929,20 @@ internal fun StudioCameraPickerOverlay(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("已勾选 ${selectedBatchIds.size} 张", color = InkPrimary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text("已勾选 ${visibleSelectedIds.size} 张", color = InkPrimary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (selectedBatchIds.isNotEmpty()) PentaxGreen else MatteCard)
-                        .clickable(enabled = selectedBatchIds.isNotEmpty()) {
-                            val chosen = filteredPhotos.filter { selectedBatchIds.contains(it.uniqueId) }
+                        .background(if (visibleSelectedIds.isNotEmpty()) PentaxGreen else MatteCard)
+                        .clickable(enabled = visibleSelectedIds.isNotEmpty()) {
+                            val chosen = filteredPhotos.filter { visibleSelectedIds.contains(it.uniqueId) }
                             viewModel.batchProcessCameraPhotoList(chosen)
                         }
                         .padding(horizontal = 16.dp, vertical = 9.dp)
                 ) {
                     Text(
-                        text = "批量套暗房出片 (${selectedBatchIds.size})",
-                        color = if (selectedBatchIds.isNotEmpty()) Color(0xFF04170B) else InkSecondary,
+                        text = "批量套暗房出片 (${visibleSelectedIds.size})",
+                        color = if (visibleSelectedIds.isNotEmpty()) Color(0xFF04170B) else InkSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )

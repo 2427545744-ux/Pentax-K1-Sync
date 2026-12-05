@@ -89,6 +89,7 @@ fun PhotoCompareOverlay(viewModel: MainViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianBg)
+            .pointerInput(Unit) {}
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
@@ -132,14 +133,21 @@ fun PhotoCompareOverlay(viewModel: MainViewModel) {
         ComparePhotoPane(
             tag = "A",
             photo = photoA,
-            bitmap = previewBitmaps[photoA.uniqueId] ?: thumbnails[photoA.uniqueId],
+            bitmap = (previewBitmaps[photoA.uniqueId] ?: thumbnails[photoA.uniqueId])?.takeIf { !it.isRecycled },
             exif = exifMap[photoA.uniqueId] ?: photoA.exif,
             isLoading = loadingIds.contains(photoA.uniqueId),
             scale = syncScale,
             offset = syncOffset,
             onTransform = { newScale, newOffset -> syncScale = newScale; syncOffset = newOffset },
             onToggleStar = { viewModel.togglePhotoStar(photoA) },
-            onDownload = { viewModel.downloadSingleFromDetail(photoA, DownloadQuality.FULL_JPG) },
+            onDownload = {
+                viewModel.enqueueDownload(
+                    photosToDownload = listOf(photoA),
+                    quality = if (photoA.isRaw) DownloadQuality.RAW else DownloadQuality.FULL_JPG,
+                    silentToast = false,
+                    clearSelection = false
+                )
+            },
             modifier = Modifier.weight(1f).fillMaxWidth()
         )
 
@@ -149,14 +157,21 @@ fun PhotoCompareOverlay(viewModel: MainViewModel) {
         ComparePhotoPane(
             tag = "B",
             photo = photoB,
-            bitmap = previewBitmaps[photoB.uniqueId] ?: thumbnails[photoB.uniqueId],
+            bitmap = (previewBitmaps[photoB.uniqueId] ?: thumbnails[photoB.uniqueId])?.takeIf { !it.isRecycled },
             exif = exifMap[photoB.uniqueId] ?: photoB.exif,
             isLoading = loadingIds.contains(photoB.uniqueId),
             scale = syncScale,
             offset = syncOffset,
             onTransform = { newScale, newOffset -> syncScale = newScale; syncOffset = newOffset },
             onToggleStar = { viewModel.togglePhotoStar(photoB) },
-            onDownload = { viewModel.downloadSingleFromDetail(photoB, DownloadQuality.FULL_JPG) },
+            onDownload = {
+                viewModel.enqueueDownload(
+                    photosToDownload = listOf(photoB),
+                    quality = if (photoB.isRaw) DownloadQuality.RAW else DownloadQuality.FULL_JPG,
+                    silentToast = false,
+                    clearSelection = false
+                )
+            },
             modifier = Modifier.weight(1f).fillMaxWidth()
         )
     }
@@ -210,9 +225,10 @@ private fun ComparePhotoPane(
             },
         contentAlignment = Alignment.Center
     ) {
-        if (bitmap != null) {
+        val safeBmp = bitmap?.takeIf { !it.isRecycled }
+        if (safeBmp != null) {
             Image(
-                bitmap = bitmap.asImageBitmap(),
+                bitmap = safeBmp.asImageBitmap(),
                 contentDescription = photo.file,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier

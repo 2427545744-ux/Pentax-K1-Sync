@@ -1,5 +1,6 @@
 package com.pentax.k1sync.ui.watermark
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -59,11 +60,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -108,6 +112,7 @@ import com.pentax.k1sync.viewmodel.MainViewModel
 import com.pentax.k1sync.viewmodel.StudioCameraPickerMode
 import com.pentax.k1sync.watermark.PentaxAccentColor
 import com.pentax.k1sync.watermark.WatermarkStyle
+import java.util.Locale
 import kotlin.math.abs
 
 private enum class StudioPanelTab(val label: String) {
@@ -135,8 +140,33 @@ fun WatermarkScreen(viewModel: MainViewModel) {
     val cropCfg = state.cropConfig
     val spk = state.spektraParams
 
-    var activePanel by remember { mutableStateOf(StudioPanelTab.LUT) }
+    var activePanel by rememberSaveable { mutableStateOf(StudioPanelTab.LUT) }
     var holdingCompareOriginal by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = activePanel == StudioPanelTab.CROP) {
+        viewModel.commitCropPreview()
+        activePanel = StudioPanelTab.LUT
+    }
+    DisposableEffect(activePanel) {
+        onDispose {
+            if (activePanel == StudioPanelTab.CROP) {
+                viewModel.commitCropPreview()
+            }
+        }
+    }
+    LaunchedEffect(
+        activePanel,
+        state.sourceBitmap,
+        state.postTone,
+        state.spektraParams,
+        state.selectedLutId,
+        state.lutIntensity,
+        state.colorGradeMode
+    ) {
+        if (activePanel == StudioPanelTab.CROP) {
+            viewModel.prepareCropStagePreview()
+        }
+    }
 
     val singlePhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -227,7 +257,7 @@ fun WatermarkScreen(viewModel: MainViewModel) {
 
         // 2. Preview Stage: Interactive 60fps Draggable/Zoomable Crop Stage in CROP tab,
         //    or Tap-to-Zoom-8x / Long-Press-Before-After Preview in all other tabs!
-        val cropStageBitmap = state.unCroppedGradedBitmap ?: state.sourceBitmap
+        val cropStageBitmap = (state.unCroppedGradedBitmap ?: state.sourceBitmap)?.takeIf { !it.isRecycled }
         if (activePanel == StudioPanelTab.CROP && cropStageBitmap != null) {
             InteractiveCropStage(
                 bitmap = cropStageBitmap,
@@ -238,18 +268,22 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                     .weight(0.95f)
             )
         } else {
+            val safePreviewBmp = state.previewBitmap?.takeIf { !it.isRecycled }
+            val safeCompareOrig = (state.croppedOriginalBitmap ?: state.sourceBitmap)?.takeIf { !it.isRecycled }
+            val latestPreviewBmp by rememberUpdatedState(safePreviewBmp)
+            val latestCompareOrig by rememberUpdatedState(safeCompareOrig)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(0.95f)
                     .background(Color(0xFF070709))
-                    .pointerInput(state.sourceBitmap, state.previewBitmap) {
+                    .pointerInput(Unit) {
                         detectTapGestures(
                             onTap = {
-                                if (state.previewBitmap != null) viewModel.setWatermarkFullscreen(true)
+                                if (latestPreviewBmp != null) viewModel.setWatermarkFullscreen(true)
                             },
                             onLongPress = {
-                                if (state.sourceBitmap != null) holdingCompareOriginal = true
+                                if (latestCompareOrig != null) holdingCompareOriginal = true
                             },
                             onPress = {
                                 try {
@@ -263,10 +297,11 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                     .padding(10.dp),
                 contentAlignment = Alignment.Center
             ) {
+                val safeClipBmp = state.clippingPreviewBitmap?.takeIf { !it.isRecycled }
                 val shownBitmap = when {
-                    holdingCompareOriginal && state.sourceBitmap != null -> state.sourceBitmap
-                    state.showClippingWarning && state.clippingPreviewBitmap != null -> state.clippingPreviewBitmap
-                    else -> state.previewBitmap
+                    holdingCompareOriginal && safeCompareOrig != null -> safeCompareOrig
+                    state.showClippingWarning && safeClipBmp != null -> safeClipBmp
+                    else -> safePreviewBmp
                 }
                 if (shownBitmap != null) {
                     Image(
@@ -572,6 +607,8 @@ fun WatermarkScreen(viewModel: MainViewModel) {
 
             // Sticky Export + Share Footer
             HorizontalDivider(thickness = 0.5.dp, color = SubtleDivider)
+            val exportBusy = state.isSaving || state.isSharing || state.batchProgress != null
+            val hasExportSource = state.sourceBitmap != null || state.isRawSource
             Row(
                 modifier = Modifier.fillMaxWidth().background(ElevatedSurface).padding(horizontal = 14.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -579,8 +616,8 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                 Row(
                     modifier = Modifier
                         .weight(1f).height(45.dp).clip(RoundedCornerShape(12.dp))
-                        .background(if (state.isSaving || (state.sourceBitmap == null && !state.isRawSource)) MatteCard else PentaxGreen)
-                        .clickable(enabled = !state.isSaving && (state.sourceBitmap != null || state.isRawSource)) { viewModel.exportWatermarkedPhoto() },
+                        .background(if (exportBusy || !hasExportSource) MatteCard else PentaxGreen)
+                        .clickable(enabled = !exportBusy && hasExportSource) { viewModel.exportWatermarkedPhoto() },
                     horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (state.isSaving) {
@@ -597,7 +634,7 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                     modifier = Modifier
                         .width(92.dp).height(45.dp).clip(RoundedCornerShape(12.dp)).background(MatteCard)
                         .border(0.5.dp, HairlineBorder, RoundedCornerShape(12.dp))
-                        .clickable(enabled = !state.isSharing && (state.sourceBitmap != null || state.isRawSource)) { viewModel.shareWatermarkedPhoto() },
+                        .clickable(enabled = !exportBusy && hasExportSource) { viewModel.shareWatermarkedPhoto() },
                     horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (state.isSharing) {
@@ -1684,9 +1721,9 @@ private fun SpektraLatitudeMeterView(lat: SpektraLatitudeReadout) {
             }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("${"%.2f".format(lat.shadowEv)} EV", color = InkSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-            Text("${"%.2f".format(lat.retainedStops)} 档宽容度保留", color = InkPrimary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-            Text("+${"%.2f".format(lat.highlightEv)} EV", color = InkSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+            Text(String.format(Locale.US, "%+.2f EV", lat.shadowEv), color = InkSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+            Text(String.format(Locale.US, "%.2f 档宽容度保留", lat.retainedStops), color = InkPrimary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            Text(String.format(Locale.US, "%+.2f EV", lat.highlightEv), color = InkSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
         }
     }
 }
@@ -1700,7 +1737,7 @@ internal fun DarkroomSliderCard(
     defaultValue: Float = 0f,
     onValueChange: (Float) -> Unit
 ) {
-    val isModified = abs(value - defaultValue) >= 0.015f
+    val isModified = abs(value - defaultValue) >= 0.01f
     Column(
         modifier = Modifier
             .fillMaxWidth().clip(RoundedCornerShape(11.dp)).background(MatteCard)

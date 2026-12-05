@@ -83,10 +83,31 @@ data class SpektraLatitudeReadout(
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is SpektraLatitudeReadout) return false
-        return shadowEv == other.shadowEv && highlightEv == other.highlightEv && retainedStops == other.retainedStops
+        return shadowEv == other.shadowEv &&
+            highlightEv == other.highlightEv &&
+            retainedStops == other.retainedStops &&
+            sceneP01 == other.sceneP01 &&
+            sceneP999 == other.sceneP999 &&
+            suggestedHighlightPullBack == other.suggestedHighlightPullBack &&
+            suggestedShadowPullBack == other.suggestedShadowPullBack &&
+            fitValid == other.fitValid &&
+            fitParamsDeltaJson == other.fitParamsDeltaJson &&
+            histogram.contentEquals(other.histogram)
     }
 
-    override fun hashCode(): Int = shadowEv.hashCode() * 31 + highlightEv.hashCode()
+    override fun hashCode(): Int {
+        var result = shadowEv.hashCode()
+        result = 31 * result + highlightEv.hashCode()
+        result = 31 * result + retainedStops.hashCode()
+        result = 31 * result + sceneP01.hashCode()
+        result = 31 * result + sceneP999.hashCode()
+        result = 31 * result + suggestedHighlightPullBack.hashCode()
+        result = 31 * result + suggestedShadowPullBack.hashCode()
+        result = 31 * result + fitValid.hashCode()
+        result = 31 * result + (fitParamsDeltaJson?.hashCode() ?: 0)
+        result = 31 * result + histogram.contentHashCode()
+        return result
+    }
 }
 
 data class SpektraDarkroomParams(
@@ -132,40 +153,47 @@ data class SpektraDarkroomParams(
             2.0.pow(-brightnessStops.toDouble()).coerceIn(0.05, 20.0)
 
         fun fromStorageJson(obj: JSONObject): SpektraDarkroomParams {
+            fun optFiniteFloat(key: String, def: Float, minV: Float, maxV: Float): Float {
+                val raw = obj.optDouble(key, def.toDouble())
+                return if (raw.isFinite()) raw.toFloat().coerceIn(minV, maxV) else def
+            }
             val fmt = FilmFormatSpec.entries.firstOrNull { it.name == obj.optString("filmFormat") } ?: FilmFormatSpec.FORMAT_135
             val diff = DiffusionFilterFamily.entries.firstOrNull { it.name == obj.optString("diffusionFamily") } ?: DiffusionFilterFamily.OFF
             val leak = LightLeakKind.entries.firstOrNull { it.name == obj.optString("leakKind") } ?: LightLeakKind.OFF
             val cf = BwCameraFilter.entries.firstOrNull { it.name == obj.optString("cameraFilter") } ?: BwCameraFilter.NONE
             val brightnessEv = if (obj.has("printBrightnessEv")) {
-                obj.optDouble("printBrightnessEv", 0.0).toFloat()
+                optFiniteFloat("printBrightnessEv", 0.0f, -2.5f, 2.5f)
             } else {
-                val pe = obj.optDouble("printExposure", 1.0).coerceIn(0.125, 8.0)
+                val rawPe = obj.optDouble("printExposure", 1.0)
+                val pe = (if (rawPe.isFinite()) rawPe else 1.0).coerceIn(0.125, 8.0)
                 (-kotlin.math.ln(pe) / kotlin.math.ln(2.0)).toFloat().coerceIn(-2.5f, 2.5f)
             }
             return SpektraDarkroomParams(
-                filmStockId = obj.optString("filmStockId", "kodak_portra_400"),
-                printStockId = obj.optString("printStockId", "kodak_portra_endura"),
+                filmStockId = obj.optString("filmStockId", "kodak_portra_400").ifBlank { "kodak_portra_400" },
+                printStockId = obj.optString("printStockId", "kodak_portra_endura").ifBlank { "kodak_portra_endura" },
                 scanFilm = obj.optBoolean("scanFilm", false),
                 filmFormat = fmt,
-                exposureCompEv = obj.optDouble("exposureCompEv", 0.0).toFloat(),
+                exposureCompEv = optFiniteFloat("exposureCompEv", 0.0f, -5.0f, 5.0f),
                 autoExposure = obj.optBoolean("autoExposure", true),
                 dirCouplersActive = obj.optBoolean("dirCouplersActive", true),
-                dirCouplersAmount = obj.optDouble("dirCouplersAmount", 1.0).toFloat().coerceIn(0f, 1.6f),
+                dirCouplersAmount = optFiniteFloat("dirCouplersAmount", 1.0f, 0f, 1.6f),
                 halationActive = obj.optBoolean("halationActive", true),
-                halationAmount = obj.optDouble("halationAmount", 1.0).toFloat(),
+                halationAmount = optFiniteFloat("halationAmount", 1.0f, 0f, 2.0f),
                 grainActive = obj.optBoolean("grainActive", true),
-                grainAmount = obj.optDouble("grainAmount", 1.0).toFloat(),
+                grainAmount = optFiniteFloat("grainAmount", 1.0f, 0f, 2.0f),
                 printBrightnessEv = brightnessEv,
-                mFilterShift = obj.optDouble("mFilterShift", 0.0).toFloat().coerceIn(-1f, 1f),
-                yFilterShift = obj.optDouble("yFilterShift", 0.0).toFloat().coerceIn(-1f, 1f),
+                mFilterShift = optFiniteFloat("mFilterShift", 0.0f, -1f, 1f),
+                yFilterShift = optFiniteFloat("yFilterShift", 0.0f, -1f, 1f),
+                glareActive = obj.optBoolean("glareActive", false),
+                glareAmount = optFiniteFloat("glareAmount", 1.0f, 0f, 2.0f),
                 cameraFilter = cf,
                 diffusionFamily = diff,
-                diffusionStrength = obj.optDouble("diffusionStrength", 0.65).toFloat(),
+                diffusionStrength = optFiniteFloat("diffusionStrength", 0.65f, 0f, 2.0f),
                 displayToneCalibrate = obj.optBoolean("displayToneCalibrate", true),
                 pushPullStops = obj.optInt("pushPullStops", 0).coerceIn(-1, 2),
                 tungsten85bActive = obj.optBoolean("tungsten85bActive", false),
                 leakKind = leak,
-                leakAmount = obj.optDouble("leakAmount", 1.0).toFloat(),
+                leakAmount = optFiniteFloat("leakAmount", 1.0f, 0f, 2.0f),
                 leakSeed = obj.optInt("leakSeed", 42)
             )
         }
@@ -331,6 +359,8 @@ data class SpektraDarkroomParams(
         put("printBrightnessEv", printBrightnessEv.toDouble())
         put("mFilterShift", mFilterShift.toDouble())
         put("yFilterShift", yFilterShift.toDouble())
+        put("glareActive", glareActive)
+        put("glareAmount", glareAmount.toDouble())
         put("diffusionFamily", diffusionFamily.name)
         put("diffusionStrength", diffusionStrength.toDouble())
         put("displayToneCalibrate", displayToneCalibrate)

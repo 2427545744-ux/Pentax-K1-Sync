@@ -39,7 +39,7 @@ set_target_properties(spk_libraw PROPERTIES
     CXX_EXTENSIONS ON
 )
 target_include_directories(spk_libraw PUBLIC "${LIBRAW_DIR}")
-target_compile_definitions(spk_libraw PUBLIC LIBRAW_NODLL PRIVATE LIBRAW_NOTHREADS _USE_MATH_DEFINES)
+target_compile_definitions(spk_libraw PUBLIC LIBRAW_NODLL LIBRAW_NOTHREADS PRIVATE _USE_MATH_DEFINES)
 target_compile_options(spk_libraw PRIVATE -w -O2)
 target_link_libraries(spk_libraw PUBLIC m)
 
@@ -124,6 +124,8 @@ target_include_directories(k1spektra PRIVATE
     "${SPEKTRA_ENGINE_DIR}/host"
 )
 target_compile_definitions(k1spektra PRIVATE _USE_MATH_DEFINES)
+target_compile_options(k1spektra PRIVATE -Wall -Wextra -Werror -Wshadow -Wformat=2)
+target_link_options(k1spektra PRIVATE "-Wl,-z,max-page-size=16384")
 target_link_libraries(k1spektra PRIVATE
     spektralab_engine
     spk_raw_io

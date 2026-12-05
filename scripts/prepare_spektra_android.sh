@@ -1,19 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s nullglob
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 UPSTREAM_DIR="$PROJECT_DIR/third_party/spektra_upstream"
 DEPS_DIR="$PROJECT_DIR/third_party/deps"
 ASSETS_DIR="$PROJECT_DIR/app/src/main/assets/spektra_engine"
+SPEKTRA_COMMIT="7c3196a7210d404bb17e4563a4edc4b8acbe1578"
 
-echo "=== [1/5] Fetching SpektraLab upstream engine ==="
-if [ ! -d "$UPSTREAM_DIR/engine" ]; then
+echo "=== [1/5] Fetching pinned SpektraLab upstream engine ($SPEKTRA_COMMIT) ==="
+CUR_HEAD=""
+if [ -d "$UPSTREAM_DIR/.git" ]; then
+  CUR_HEAD="$(git -C "$UPSTREAM_DIR" rev-parse HEAD 2>/dev/null || true)"
+fi
+if [ ! -d "$UPSTREAM_DIR/engine" ] || [ "$CUR_HEAD" != "$SPEKTRA_COMMIT" ]; then
   rm -rf "$UPSTREAM_DIR"
-  mkdir -p "$(dirname "$UPSTREAM_DIR")"
-  git clone --depth 1 https://github.com/JamesQiu2005/SpektraLab.git "$UPSTREAM_DIR"
+  mkdir -p "$UPSTREAM_DIR"
+  git -C "$UPSTREAM_DIR" init -q
+  git -C "$UPSTREAM_DIR" remote add origin https://github.com/JamesQiu2005/SpektraLab.git
+  git -C "$UPSTREAM_DIR" fetch --depth 1 origin "$SPEKTRA_COMMIT"
+  git -C "$UPSTREAM_DIR" checkout -q --detach FETCH_HEAD
 else
-  echo "SpektraLab upstream already present at $UPSTREAM_DIR"
+  echo "SpektraLab upstream already pinned at $SPEKTRA_COMMIT ($UPSTREAM_DIR)"
 fi
 
 ENGINE_DIR="$UPSTREAM_DIR/engine"
@@ -23,11 +32,13 @@ mkdir -p "$DEPS_DIR"
 if [ -x "$ENGINE_DIR/setup-deps.sh" ]; then
   bash "$ENGINE_DIR/setup-deps.sh" "$DEPS_DIR"
 else
-  if [ ! -d "$DEPS_DIR/LibRaw-0.22.2" ]; then
+  if [ ! -f "$DEPS_DIR/LibRaw-0.22.2/libraw/libraw.h" ]; then
+    rm -rf "$DEPS_DIR/LibRaw-0.22.2" "$DEPS_DIR/LibRaw-0.22.2.zip"
     curl -fsSL -o "$DEPS_DIR/LibRaw-0.22.2.zip" "https://codeload.github.com/LibRaw/LibRaw/zip/refs/tags/0.22.2"
     python3 -c "import zipfile; zipfile.ZipFile('$DEPS_DIR/LibRaw-0.22.2.zip').extractall('$DEPS_DIR')"
   fi
-  if [ ! -d "$DEPS_DIR/Vulkan-Headers" ]; then
+  if [ ! -f "$DEPS_DIR/Vulkan-Headers/include/vulkan/vulkan_core.h" ]; then
+    rm -rf "$DEPS_DIR/Vulkan-Headers"
     git clone --depth 1 --branch vulkan-sdk-1.4.341.0 https://github.com/KhronosGroup/Vulkan-Headers.git "$DEPS_DIR/Vulkan-Headers"
   fi
 fi
@@ -52,6 +63,10 @@ for comp in "$SHADER_SRC_DIR"/*.comp; do
   "$GLSLANG" -V --target-env vulkan1.0 -I"$SHADER_SRC_DIR" -o "$ASSETS_DIR/vulkan/${name}.spv" "$comp"
   SPV_COUNT=$((SPV_COUNT + 1))
 done
+if [ "$SPV_COUNT" -eq 0 ]; then
+  echo "ERROR: No .comp Vulkan compute shaders found in $SHADER_SRC_DIR!" >&2
+  exit 1
+fi
 echo "Compiled $SPV_COUNT Vulkan SPIR-V compute shaders."
 
 echo "=== [5/5] Staging slimmed 81-wavelength spectral resources & full 121-film catalog ==="
