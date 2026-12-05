@@ -307,7 +307,11 @@ data class HistogramData(
     val luma: FloatArray,
     val red: FloatArray,
     val green: FloatArray,
-    val blue: FloatArray
+    val blue: FloatArray,
+    val toneKeyLabel: String = "",
+    val clipHighPct: Float = 0f,
+    val clipLowPct: Float = 0f,
+    val singleChannelClipPct: Float = 0f
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -315,7 +319,11 @@ data class HistogramData(
         return luma.contentEquals(other.luma) &&
             red.contentEquals(other.red) &&
             green.contentEquals(other.green) &&
-            blue.contentEquals(other.blue)
+            blue.contentEquals(other.blue) &&
+            toneKeyLabel == other.toneKeyLabel &&
+            clipHighPct == other.clipHighPct &&
+            clipLowPct == other.clipLowPct &&
+            singleChannelClipPct == other.singleChannelClipPct
     }
 
     override fun hashCode(): Int {
@@ -323,6 +331,10 @@ data class HistogramData(
         result = 31 * result + red.contentHashCode()
         result = 31 * result + green.contentHashCode()
         result = 31 * result + blue.contentHashCode()
+        result = 31 * result + toneKeyLabel.hashCode()
+        result = 31 * result + clipHighPct.hashCode()
+        result = 31 * result + clipLowPct.hashCode()
+        result = 31 * result + singleChannelClipPct.hashCode()
         return result
     }
 }

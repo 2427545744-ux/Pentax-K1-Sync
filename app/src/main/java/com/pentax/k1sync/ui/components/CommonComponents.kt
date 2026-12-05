@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -197,39 +198,113 @@ fun PentaxK1SilhouetteIcon(
 @Composable
 fun RgbHistogramView(
     histogram: HistogramData,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showZoneGrid: Boolean = false
 ) {
-    Canvas(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(48.dp)
+            .height(if (showZoneGrid) 58.dp else 48.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(Brush.verticalGradient(listOf(Color(0xCC0D0D10), Color(0xEE08080A))))
+            .background(Brush.verticalGradient(listOf(Color(0xD80D0D10), Color(0xF008080A))))
             .border(0.5.dp, HairlineBorder, RoundedCornerShape(8.dp))
-            .padding(horizontal = 4.dp, vertical = 3.dp)
     ) {
-        val bins = histogram.luma.size
-        if (bins < 2) return@Canvas
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(
+                    start = 4.dp,
+                    end = 4.dp,
+                    top = if (showZoneGrid) 14.dp else 3.dp,
+                    bottom = if (showZoneGrid) 11.dp else 3.dp
+                )
+        ) {
+            val bins = histogram.luma.size
+            if (bins < 2) return@Canvas
 
-        fun drawChannel(values: FloatArray, color: Color) {
-            val count = minOf(bins, values.size)
-            if (count < 2) return
-            val stepX = size.width / (count - 1)
-            val path = Path().apply {
-                moveTo(0f, size.height)
-                for (i in 0 until count) {
-                    lineTo(i * stepX, size.height * (1f - values[i].coerceIn(0f, 1f)))
+            if (showZoneGrid) {
+                for (zone in 1..9) {
+                    val x = size.width * (zone / 10f)
+                    val isMidZone = zone == 5
+                    drawLine(
+                        color = if (isMidZone) Color(0x55FFFFFF) else Color(0x1EFFFFFF),
+                        start = Offset(x, 0f),
+                        end = Offset(x, size.height),
+                        strokeWidth = if (isMidZone) 1.1f else 0.7f
+                    )
                 }
-                lineTo(size.width, size.height)
-                close()
             }
-            drawPath(path, color = color)
+
+            fun drawChannel(values: FloatArray, color: Color) {
+                val count = minOf(bins, values.size)
+                if (count < 2) return
+                val stepX = size.width / (count - 1)
+                val path = Path().apply {
+                    moveTo(0f, size.height)
+                    for (i in 0 until count) {
+                        lineTo(i * stepX, size.height * (1f - values[i].coerceIn(0f, 1f)))
+                    }
+                    lineTo(size.width, size.height)
+                    close()
+                }
+                drawPath(path, color = color)
+            }
+
+            drawChannel(histogram.red, Color(0x55FF453A))
+            drawChannel(histogram.green, Color(0x5530D158))
+            drawChannel(histogram.blue, Color(0x550A84FF))
+            drawChannel(histogram.luma, Color(0x66FFFFFF))
         }
 
-        drawChannel(histogram.red, Color(0x55FF453A))
-        drawChannel(histogram.green, Color(0x5530D158))
-        drawChannel(histogram.blue, Color(0x550A84FF))
-        drawChannel(histogram.luma, Color(0x66FFFFFF))
+        if (showZoneGrid) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = histogram.toneKeyLabel.ifBlank { "十区直方图" },
+                    color = InkPrimary.copy(alpha = 0.92f),
+                    fontSize = 8.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (histogram.clipLowPct >= 0.8f) {
+                        Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(Color(0xFF0A84FF)))
+                    }
+                    if (histogram.singleChannelClipPct >= 1.2f) {
+                        Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(Color(0xFFFF9F0A)))
+                    }
+                    if (histogram.clipHighPct >= 0.3f) {
+                        Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(Color(0xFFFF2D55)))
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                listOf("0", "III", "V", "VII", "X").forEach { z ->
+                    Text(
+                        text = z,
+                        color = if (z == "V") InkPrimary.copy(alpha = 0.72f) else InkSecondary.copy(alpha = 0.72f),
+                        fontSize = 7.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        }
     }
 }
 

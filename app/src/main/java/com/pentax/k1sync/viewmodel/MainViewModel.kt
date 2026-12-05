@@ -21,8 +21,11 @@ import com.pentax.k1sync.image.LutPreset
 import com.pentax.k1sync.image.PhotoCollageGenerator
 import com.pentax.k1sync.image.PostDarkroomAdjuster
 import com.pentax.k1sync.image.ColorBalanceZone
+import com.pentax.k1sync.image.LocalMaskItem
+import com.pentax.k1sync.image.LocalMaskType
 import com.pentax.k1sync.image.PostToneConfig
 import com.pentax.k1sync.image.PsGradePreset
+import com.pentax.k1sync.image.WhiteBalanceEyedropperSolver
 import com.pentax.k1sync.model.CameraInfo
 import com.pentax.k1sync.network.WifiLinkTelemetry
 import com.pentax.k1sync.model.CameraPhoto
@@ -163,6 +166,9 @@ data class WatermarkEditorState(
     val previewBitmap: Bitmap? = null,
     val clippingPreviewBitmap: Bitmap? = null,
     val showClippingWarning: Boolean = false,
+    val wbEyedropperActive: Boolean = false,
+    val selectedLocalMaskId: String? = null,
+    val showLocalMaskOverlay: Boolean = true,
     val pendingRawPhoto: CameraPhoto? = null,
     val backgroundRawProgress: Float? = null,
     val backgroundRawSpeedText: String = "",
@@ -1408,6 +1414,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         sourceFileName = photo.file,
                         config = nextCfg,
                         cropConfig = CropStraightenConfig(),
+                        postTone = it.postTone.copy(localMasks = emptyList()),
+                        selectedLocalMaskId = null,
+                        wbEyedropperActive = false,
                         spektraParams = it.spektraParams.copy(
                             rawCustomWb = false,
                             autoExposure = true,
@@ -1559,6 +1568,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             sourceFileName = rawPhoto.file,
                             config = nextCfg,
                             cropConfig = CropStraightenConfig(),
+                            postTone = it.postTone.copy(localMasks = emptyList()),
+                            selectedLocalMaskId = null,
+                            wbEyedropperActive = false,
                             spektraLatitude = null
                         )
                     }
@@ -1617,6 +1629,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         colorGradeMode = ColorGradeMode.SPEKTRA_DARKROOM,
                         config = nextCfg,
                         cropConfig = CropStraightenConfig(),
+                        postTone = st.postTone.copy(localMasks = emptyList()),
+                        selectedLocalMaskId = null,
+                        wbEyedropperActive = false,
                         spektraParams = st.spektraParams.copy(
                             rawCustomWb = false,
                             autoExposure = true,
@@ -3045,15 +3060,181 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetPostTone() {
         recordStudioHistory()
-        _watermarkState.update { it.copy(postTone = PostToneConfig(), fullscreenHighResBitmap = null, fullscreenHighResNoWmBitmap = null) }
+        _watermarkState.update {
+            it.copy(
+                postTone = PostToneConfig(),
+                selectedLocalMaskId = null,
+                wbEyedropperActive = false,
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
+            )
+        }
         triggerWatermarkPreview(0L)
     }
 
     fun applyPsGradePreset(preset: PsGradePreset) {
         recordStudioHistory()
-        _watermarkState.update { it.copy(postTone = preset.config, fullscreenHighResBitmap = null, fullscreenHighResNoWmBitmap = null) }
+        _watermarkState.update {
+            val nextTone = if (preset == PsGradePreset.NONE) {
+                PostToneConfig()
+            } else {
+                preset.config.copy(localMasks = it.postTone.localMasks)
+            }
+            it.copy(
+                postTone = nextTone,
+                selectedLocalMaskId = if (preset == PsGradePreset.NONE) null else it.selectedLocalMaskId,
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
+            )
+        }
         triggerWatermarkPreview(0L)
         showToast(if (preset == PsGradePreset.NONE) "已清空全部 PS 混色参数" else "已套用 PS 混色：${preset.label}")
+    }
+
+    fun toggleWbEyedropper(forceOff: Boolean = false) {
+        val st = _watermarkState.value
+        val next = if (forceOff) false else !st.wbEyedropperActive
+        if (next && st.gradedNoWatermarkBitmap == null && st.previewBitmap == null && st.sourceBitmap == null) {
+            showToast("请先载入照片后再使用吸管校色")
+            return
+        }
+        _watermarkState.update { it.copy(wbEyedropperActive = next, fullscreenPreview = if (next) false else it.fullscreenPreview) }
+        if (next) {
+            val isRaw = st.isRawSource && st.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM
+            showToast(
+                if (isRaw) "吸管已开：点选或拖动中性灰/白区域校准 14-bit RAW 色温"
+                else "吸管已开：点选或拖动中性灰/白区域自动校准白平衡"
+            )
+        }
+    }
+
+    fun applyWbEyedropperAt(normX: Float, normY: Float) {
+        val st = _watermarkState.value
+        val sampleBmp = (st.gradedNoWatermarkBitmap ?: st.previewBitmap ?: st.sourceBitmap)?.takeIf { !it.isRecycled } ?: return
+        val isRawDarkroom = st.isRawSource && st.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM
+        val spk = st.spektraParams
+        val curRawK = if (spk.rawCustomWb) spk.rawTempKelvin else st.asShotTempKelvin
+        val curRawT = if (spk.rawCustomWb) spk.rawTint else st.asShotTint
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.Default) {
+                WhiteBalanceEyedropperSolver.solveAt(
+                    bitmap = sampleBmp,
+                    normX = normX,
+                    normY = normY,
+                    isRawDarkroomMode = isRawDarkroom,
+                    currentPostTemp = st.postTone.temperature,
+                    currentPostTint = st.postTone.tint,
+                    currentRawTempKelvin = curRawK,
+                    currentRawTint = curRawT
+                )
+            }
+            if (res.isWarning) {
+                showToast(res.warningMessage ?: "该取样点过亮或过暗，请换一个中性灰区域")
+                return@launch
+            }
+            if (isRawDarkroom && res.newRawTempKelvin != null && res.newRawTint != null) {
+                updateRawWhiteBalance(res.newRawTempKelvin, res.newRawTint)
+                showToast(
+                    String.format(
+                        Locale.US,
+                        "RAW 吸管校色 (%s) → %dK · 色调 %+.0f",
+                        res.sampledHex,
+                        res.newRawTempKelvin.toInt(),
+                        res.newRawTint
+                    )
+                )
+            } else if (res.newPostTemp != null && res.newPostTint != null) {
+                updatePostTone { it.copy(temperature = res.newPostTemp, tint = res.newPostTint) }
+                showToast(
+                    String.format(
+                        Locale.US,
+                        "吸管校色 (%s) → 色温 %+.0f · 色调 %+.0f",
+                        res.sampledHex,
+                        res.newPostTemp * 100f,
+                        res.newPostTint * 100f
+                    )
+                )
+            }
+        }
+    }
+
+    fun addLocalMask(type: LocalMaskType) {
+        val curMasks = _watermarkState.value.postTone.localMasks
+        if (curMasks.size >= LocalMaskItem.MAX_MASKS) {
+            showToast("最多支持叠加 ${LocalMaskItem.MAX_MASKS} 个局部蒙版")
+            return
+        }
+        recordStudioHistory()
+        val id = "lm_${System.currentTimeMillis()}_${curMasks.size}"
+        val newMask = when (type) {
+            LocalMaskType.RADIAL -> LocalMaskItem.defaultRadial(id)
+            LocalMaskType.LINEAR -> LocalMaskItem.defaultLinear(id)
+        }
+        _watermarkState.update { st ->
+            st.copy(
+                postTone = st.postTone.copy(localMasks = st.postTone.localMasks + newMask),
+                selectedLocalMaskId = id,
+                showLocalMaskOverlay = true,
+                wbEyedropperActive = false,
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
+            )
+        }
+        showToast(
+            if (type == LocalMaskType.RADIAL) "已添加径向蒙版：拖动预览圆心移位，拖外圈绿点缩放"
+            else "已添加线性渐变：拖动起点(实心)与终点(空心)控制范围"
+        )
+    }
+
+    fun selectLocalMask(id: String?) {
+        _watermarkState.update { it.copy(selectedLocalMaskId = id) }
+    }
+
+    fun updateLocalMask(id: String, coalesceTag: String = "local_mask", transform: (LocalMaskItem) -> LocalMaskItem) {
+        recordStudioHistory(coalesceTag)
+        _watermarkState.update { st ->
+            val updated = st.postTone.localMasks.map { m -> if (m.id == id) transform(m) else m }
+            st.copy(
+                postTone = st.postTone.copy(localMasks = updated),
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
+            )
+        }
+        triggerWatermarkPreview(16L)
+    }
+
+    fun removeLocalMask(id: String) {
+        recordStudioHistory()
+        _watermarkState.update { st ->
+            val remaining = st.postTone.localMasks.filterNot { it.id == id }
+            val nextSel = if (st.selectedLocalMaskId == id) remaining.lastOrNull()?.id else st.selectedLocalMaskId
+            st.copy(
+                postTone = st.postTone.copy(localMasks = remaining),
+                selectedLocalMaskId = nextSel,
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
+            )
+        }
+        triggerWatermarkPreview(0L)
+    }
+
+    fun toggleLocalMaskOverlay() {
+        _watermarkState.update { it.copy(showLocalMaskOverlay = !it.showLocalMaskOverlay) }
+    }
+
+    fun clearAllLocalMasks() {
+        if (_watermarkState.value.postTone.localMasks.isEmpty()) return
+        recordStudioHistory()
+        _watermarkState.update { st ->
+            st.copy(
+                postTone = st.postTone.copy(localMasks = emptyList()),
+                selectedLocalMaskId = null,
+                fullscreenHighResBitmap = null,
+                fullscreenHighResNoWmBitmap = null
+            )
+        }
+        triggerWatermarkPreview(0L)
+        showToast("已清空全部局部蒙版")
     }
 
     fun resetPsColorBalanceZone(zone: ColorBalanceZone) {
@@ -3350,7 +3531,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             id = "rec_${System.currentTimeMillis()}",
             name = clean.take(18),
             params = _watermarkState.value.spektraParams,
-            postTone = _watermarkState.value.postTone
+            postTone = _watermarkState.value.postTone.copy(localMasks = emptyList())
         )
         val updated = (listOf(recipe) + _darkroomRecipes.value).take(20)
         _darkroomRecipes.value = updated
@@ -3495,7 +3676,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _watermarkState.update { st -> if (st.showClippingWarning) st.copy(clippingPreviewBitmap = overlay) else st }
                 }
             }
-            showToast("溢出提示已开：红色=死白过曝 · 蓝色=死黑欠曝（仅预览显示，不写入成片）")
+            showToast("溢出提示已开：红=死白过曝 · 橙=单通道溢出 · 蓝=死黑欠曝（仅预览显示）")
         }
     }
 
@@ -3828,6 +4009,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         sourceFileName = resolveUriDisplayName(uri).ifBlank { "PENTAX_${System.currentTimeMillis() % 100000}.jpg" },
                         config = nextConfig,
                         cropConfig = CropStraightenConfig(),
+                        postTone = state.postTone.copy(localMasks = emptyList()),
+                        selectedLocalMaskId = null,
+                        wbEyedropperActive = false,
                         spektraParams = state.spektraParams.copy(
                             rawCustomWb = false,
                             autoExposure = true,
@@ -3926,6 +4110,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 colorGradeMode = ColorGradeMode.SPEKTRA_DARKROOM,
                 config = nextCfg,
                 cropConfig = CropStraightenConfig(),
+                postTone = state.postTone.copy(localMasks = emptyList()),
+                selectedLocalMaskId = null,
+                wbEyedropperActive = false,
                 asShotTempKelvin = asShotWb.first,
                 asShotTint = asShotWb.second,
                 spektraParams = state.spektraParams.copy(
@@ -4291,8 +4478,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val surroundMode = state.spektraParams.resolveViewingSurroundMode()
             val lutPreset = state.activeLutPreset
             val lutIntensity = state.lutIntensity
-            val jpgBatchPostTone = resolveEffectivePostTone(state.copy(isRawSource = false))
-            val rawBatchPostTone = resolveEffectivePostTone(state.copy(isRawSource = true))
+            val jpgBatchPostTone = resolveEffectivePostTone(state.copy(isRawSource = false)).copy(localMasks = emptyList())
+            val rawBatchPostTone = resolveEffectivePostTone(state.copy(isRawSource = true)).copy(localMasks = emptyList())
             val cropRatioOnly = CropStraightenConfig(aspectRatio = state.cropConfig.aspectRatio)
             val maxEdge = if (baseConfig.highQualityExport) null else 2560
             var successCount = 0
@@ -4456,7 +4643,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val baseConfig = state.config
             val batchSpektraJson = state.spektraParams.toBatchExportJson()
             val surroundMode = state.spektraParams.resolveViewingSurroundMode()
-            val jpgBatchPostTone = resolveEffectivePostTone(state.copy(isRawSource = false))
+            val jpgBatchPostTone = resolveEffectivePostTone(state.copy(isRawSource = false)).copy(localMasks = emptyList())
             val lutPreset = state.activeLutPreset
             val lutIntensity = state.lutIntensity
             val cropRatioOnly = CropStraightenConfig(aspectRatio = state.cropConfig.aspectRatio)

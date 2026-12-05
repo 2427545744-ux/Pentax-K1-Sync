@@ -72,21 +72,23 @@ import com.pentax.k1sync.viewmodel.MainViewModel
 import com.pentax.k1sync.viewmodel.WatermarkEditorState
 import kotlin.math.abs
 
-private enum class PsSubTab(val label: String) {
-    BASIC("预设/基础"),
-    CURVE("色调曲线"),
-    BALANCE("色彩平衡"),
-    HSL_POLISH("HSL/质感")
+internal enum class PsSubTab(val label: String) {
+    BASIC("基础"),
+    CURVE("曲线"),
+    BALANCE("平衡"),
+    HSL_POLISH("HSL"),
+    LOCAL("蒙版")
 }
 
 @Composable
 internal fun PsColorGradingPanel(
     state: WatermarkEditorState,
     viewModel: MainViewModel,
+    activeSubTab: PsSubTab,
+    onSelectSubTab: (PsSubTab) -> Unit,
     onJumpToDarkroom: () -> Unit = {}
 ) {
     val pt = state.postTone
-    var activeSubTab by rememberSaveable { mutableStateOf(PsSubTab.BASIC) }
     var activeCbZone by rememberSaveable { mutableStateOf(ColorBalanceZone.SHADOWS) }
     var activeCurveChannel by rememberSaveable { mutableStateOf(CurveChannel.LUMA) }
     var showBlendLayerAdvanced by rememberSaveable { mutableStateOf(false) }
@@ -95,6 +97,7 @@ internal fun PsColorGradingPanel(
     val curveModified = pt.hasToneCurve
     val balanceModified = pt.hasColorBalance || pt.hasBlendLayer
     val hslModified = pt.hasHslAdjust || abs(pt.clarity) >= 0.01f || pt.sharpen >= 0.01f || abs(pt.vignette) >= 0.01f
+    val localModified = pt.hasLocalMasks
 
     Column(
         modifier = Modifier
@@ -114,6 +117,7 @@ internal fun PsColorGradingPanel(
                     PsSubTab.CURVE -> curveModified
                     PsSubTab.BALANCE -> balanceModified
                     PsSubTab.HSL_POLISH -> hslModified
+                    PsSubTab.LOCAL -> localModified
                 }
                 Row(
                     modifier = Modifier
@@ -121,7 +125,7 @@ internal fun PsColorGradingPanel(
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (sel) PentaxGreen.copy(alpha = 0.20f) else MatteCard)
                         .border(0.6.dp, if (sel) PentaxGreen else HairlineBorder, RoundedCornerShape(8.dp))
-                        .clickable { activeSubTab = tab }
+                        .clickable { onSelectSubTab(tab) }
                         .padding(vertical = 6.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
@@ -165,7 +169,8 @@ internal fun PsColorGradingPanel(
                     Text("PS 混色风格预设（一键套用 · 可二次精调）", color = InkSecondary, fontSize = 11.sp)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                         items(PsGradePreset.entries) { preset ->
-                            val isCurrent = (preset == PsGradePreset.NONE && pt.isIdentity) || (preset != PsGradePreset.NONE && pt == preset.config)
+                            val isCurrent = (preset == PsGradePreset.NONE && pt.isIdentity) ||
+                                (preset != PsGradePreset.NONE && pt.copy(localMasks = emptyList()) == preset.config)
                             Column(
                                 modifier = Modifier
                                     .width(106.dp)
@@ -201,13 +206,27 @@ internal fun PsColorGradingPanel(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("白平衡微调", color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        if (pt.hasWhiteBalance) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                "归零白平衡",
-                                color = PentaxGreen,
-                                fontSize = 11.sp,
-                                modifier = Modifier.clickable { viewModel.updatePostTone { it.copy(temperature = 0f, tint = 0f) } }
+                                text = if (state.wbEyedropperActive) "吸管取样中" else "吸管点校",
+                                color = if (state.wbEyedropperActive) Color(0xFF04170B) else WarmAmber,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (state.wbEyedropperActive) WarmAmber else WarmAmber.copy(alpha = 0.16f))
+                                    .border(0.5.dp, WarmAmber.copy(alpha = 0.7f), RoundedCornerShape(7.dp))
+                                    .clickable { viewModel.toggleWbEyedropper() }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
                             )
+                            if (pt.hasWhiteBalance) {
+                                Text(
+                                    "归零",
+                                    color = PentaxGreen,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.clickable { viewModel.updatePostTone { it.copy(temperature = 0f, tint = 0f) } }
+                                )
+                            }
                         }
                     }
                     if (state.isRawSource && state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM) {
@@ -632,6 +651,9 @@ internal fun PsColorGradingPanel(
                     DarkroomSliderCard("光学暗角 (Vignette · 暗角 ↔ 柔白)", "${"%+.0f".format(pt.vignette * 100f)}", pt.vignette, -1f..1f) { v ->
                         viewModel.updatePostTone { it.copy(vignette = v) }
                     }
+                }
+                PsSubTab.LOCAL -> {
+                    LocalMaskPanel(state = state, viewModel = viewModel)
                 }
             }
             Spacer(Modifier.height(8.dp))

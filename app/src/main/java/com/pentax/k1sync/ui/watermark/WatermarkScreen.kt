@@ -141,9 +141,13 @@ fun WatermarkScreen(viewModel: MainViewModel) {
     val spk = state.spektraParams
 
     var activePanel by rememberSaveable { mutableStateOf(StudioPanelTab.LUT) }
+    var activePsSubTab by rememberSaveable { mutableStateOf(PsSubTab.BASIC) }
     var holdingCompareOriginal by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = activePanel == StudioPanelTab.CROP) {
+    BackHandler(enabled = state.wbEyedropperActive) {
+        viewModel.toggleWbEyedropper(forceOff = true)
+    }
+    BackHandler(enabled = activePanel == StudioPanelTab.CROP && !state.wbEyedropperActive) {
         viewModel.commitCropPreview()
         activePanel = StudioPanelTab.LUT
     }
@@ -269,7 +273,16 @@ fun WatermarkScreen(viewModel: MainViewModel) {
             )
         } else {
             val safePreviewBmp = state.previewBitmap?.takeIf { !it.isRecycled }
+            val safeGradedCleanBmp = state.gradedNoWatermarkBitmap?.takeIf { !it.isRecycled }
+            val safeClipBmp = state.clippingPreviewBitmap?.takeIf { !it.isRecycled }
             val safeCompareOrig = (state.croppedOriginalBitmap ?: state.sourceBitmap)?.takeIf { !it.isRecycled }
+            val isEyedropperMode = state.wbEyedropperActive && (safeGradedCleanBmp != null || safePreviewBmp != null)
+            val isLocalMaskMode = !isEyedropperMode &&
+                activePanel == StudioPanelTab.PS_GRADE &&
+                activePsSubTab == PsSubTab.LOCAL &&
+                state.postTone.localMasks.isNotEmpty() &&
+                (safeGradedCleanBmp != null || safePreviewBmp != null)
+            val interactiveOverlayActive = isEyedropperMode || (isLocalMaskMode && state.showLocalMaskOverlay)
             val latestPreviewBmp by rememberUpdatedState(safePreviewBmp)
             val latestCompareOrig by rememberUpdatedState(safeCompareOrig)
             Box(
@@ -277,7 +290,8 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                     .fillMaxWidth()
                     .weight(0.95f)
                     .background(Color(0xFF070709))
-                    .pointerInput(Unit) {
+                    .pointerInput(interactiveOverlayActive) {
+                        if (interactiveOverlayActive) return@pointerInput
                         detectTapGestures(
                             onTap = {
                                 if (latestPreviewBmp != null) viewModel.setWatermarkFullscreen(true)
@@ -297,10 +311,11 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                     .padding(10.dp),
                 contentAlignment = Alignment.Center
             ) {
-                val safeClipBmp = state.clippingPreviewBitmap?.takeIf { !it.isRecycled }
                 val shownBitmap = when {
                     holdingCompareOriginal && safeCompareOrig != null -> safeCompareOrig
+                    isEyedropperMode && safeGradedCleanBmp != null -> safeGradedCleanBmp
                     state.showClippingWarning && safeClipBmp != null -> safeClipBmp
+                    isLocalMaskMode && safeGradedCleanBmp != null -> safeGradedCleanBmp
                     else -> safePreviewBmp
                 }
                 if (shownBitmap != null) {
@@ -310,6 +325,25 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
                     )
+                    if (isEyedropperMode) {
+                        EyedropperPreviewOverlay(
+                            bitmap = shownBitmap,
+                            isRawMode = state.isRawSource && state.colorGradeMode == ColorGradeMode.SPEKTRA_DARKROOM,
+                            onSampleCommit = { nx, ny -> viewModel.applyWbEyedropperAt(nx, ny) },
+                            onExit = { viewModel.toggleWbEyedropper(forceOff = true) },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (isLocalMaskMode && !holdingCompareOriginal) {
+                        LocalMaskPreviewOverlay(
+                            bitmap = shownBitmap,
+                            masks = state.postTone.localMasks,
+                            selectedMaskId = state.selectedLocalMaskId,
+                            showOverlay = state.showLocalMaskOverlay,
+                            onSelectMask = { viewModel.selectLocalMask(it) },
+                            onUpdateMask = { id, tag, fn -> viewModel.updateLocalMask(id, tag, fn) },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
 
                 if (state.isRendering && !holdingCompareOriginal) {
@@ -345,6 +379,13 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                         if (!state.postTone.isIdentity) {
                             val psLabel = if (state.postTone.hasBlendLayer) "PS混色·${state.postTone.blendMode.label}" else "PS混色"
                             PreviewMicroBadge(psLabel, WarmAmber)
+                        }
+                        val activeMaskCount = state.postTone.localMasks.count { !it.isIdentity }
+                        if (activeMaskCount > 0) {
+                            PreviewMicroBadge("蒙版×$activeMaskCount", PentaxGreen)
+                        }
+                        if (state.showClippingWarning) {
+                            PreviewMicroBadge("红死白·橙单色·蓝死黑", PentaxRed)
                         }
                         if (!cropCfg.isIdentity) {
                             PreviewMicroBadge(
@@ -415,55 +456,58 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                         }
                     }
                     val histData = studioHistogram
-                    if (showStudioHistogram && histData != null) {
+                    if (showStudioHistogram && histData != null && !isEyedropperMode) {
                         RgbHistogramView(
                             histogram = histData,
+                            showZoneGrid = true,
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
-                                .width(126.dp)
-                                .height(42.dp)
+                                .width(158.dp)
+                                .height(58.dp)
                         )
                     }
-                    Row(
-                        modifier = Modifier.align(Alignment.BottomEnd),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(if (state.showClippingWarning) PentaxRed.copy(alpha = 0.85f) else Color(0xB8000000))
-                                .border(0.5.dp, if (state.showClippingWarning) PentaxRed else Color(0x44FFFFFF), RoundedCornerShape(16.dp))
-                                .clickable { viewModel.toggleClippingWarning() }
-                                .padding(horizontal = 8.dp, vertical = 5.dp)
-                        ) {
-                            Text("溢出", color = Color.White, fontSize = 10.sp, fontWeight = if (state.showClippingWarning) FontWeight.Bold else FontWeight.Normal)
-                        }
+                    if (!isEyedropperMode) {
                         Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(if (showStudioHistogram) WarmAmber.copy(alpha = 0.28f) else Color(0xB8000000))
-                                .border(0.5.dp, if (showStudioHistogram) WarmAmber else Color(0x44FFFFFF), RoundedCornerShape(16.dp))
-                                .clickable { viewModel.toggleStudioHistogram() }
-                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            modifier = Modifier.align(Alignment.BottomEnd),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Rounded.BarChart, contentDescription = "直方图", tint = if (showStudioHistogram) WarmAmber else Color.White, modifier = Modifier.size(13.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("直方图", color = Color.White, fontSize = 10.sp)
-                        }
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(Color(0xB8000000))
-                                .border(0.5.dp, Color(0x44FFFFFF), RoundedCornerShape(16.dp))
-                                .clickable { viewModel.setWatermarkFullscreen(true) }
-                                .padding(horizontal = 9.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Rounded.ZoomIn, contentDescription = "放大检视", tint = PentaxGreen, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("放大检视", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(if (state.showClippingWarning) PentaxRed.copy(alpha = 0.85f) else Color(0xB8000000))
+                                    .border(0.5.dp, if (state.showClippingWarning) PentaxRed else Color(0x44FFFFFF), RoundedCornerShape(16.dp))
+                                    .clickable { viewModel.toggleClippingWarning() }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                            ) {
+                                Text("溢出", color = Color.White, fontSize = 10.sp, fontWeight = if (state.showClippingWarning) FontWeight.Bold else FontWeight.Normal)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(if (showStudioHistogram) WarmAmber.copy(alpha = 0.28f) else Color(0xB8000000))
+                                    .border(0.5.dp, if (showStudioHistogram) WarmAmber else Color(0x44FFFFFF), RoundedCornerShape(16.dp))
+                                    .clickable { viewModel.toggleStudioHistogram() }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.BarChart, contentDescription = "直方图", tint = if (showStudioHistogram) WarmAmber else Color.White, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("直方图", color = Color.White, fontSize = 10.sp)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color(0xB8000000))
+                                    .border(0.5.dp, Color(0x44FFFFFF), RoundedCornerShape(16.dp))
+                                    .clickable { viewModel.setWatermarkFullscreen(true) }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.ZoomIn, contentDescription = "放大检视", tint = PentaxGreen, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("放大检视", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                            }
                         }
                     }
                 }
@@ -560,7 +604,10 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                                 val enteringCrop = (activePanel != StudioPanelTab.CROP && tab == StudioPanelTab.CROP)
                                 activePanel = tab
                                 if (leavingCrop) viewModel.commitCropPreview()
-                                if (enteringCrop) viewModel.prepareCropStagePreview()
+                                if (enteringCrop) {
+                                    viewModel.toggleWbEyedropper(forceOff = true)
+                                    viewModel.prepareCropStagePreview()
+                                }
                             }
                             .padding(horizontal = 11.dp, vertical = 6.dp)
                     ) {
@@ -581,6 +628,8 @@ fun WatermarkScreen(viewModel: MainViewModel) {
                     StudioPanelTab.PS_GRADE -> PsColorGradingPanel(
                         state = state,
                         viewModel = viewModel,
+                        activeSubTab = activePsSubTab,
+                        onSelectSubTab = { activePsSubTab = it },
                         onJumpToDarkroom = { activePanel = StudioPanelTab.LUT }
                     )
                     StudioPanelTab.CROP -> CropStraightenWorkbenchTab(
@@ -1056,8 +1105,22 @@ private fun DarkroomLutWorkbenchTab(
                 ) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("RAW 解码白平衡 (LibRaw DNG 色温)", color = WarmAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        if (spk.rawCustomWb) {
-                            Text("恢复拍摄白平衡", color = PentaxGreen, fontSize = 10.sp, modifier = Modifier.clickable { viewModel.resetRawWhiteBalanceToAsShot() })
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = if (state.wbEyedropperActive) "吸管取样中" else "吸管点校",
+                                color = if (state.wbEyedropperActive) Color(0xFF04170B) else WarmAmber,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (state.wbEyedropperActive) WarmAmber else WarmAmber.copy(alpha = 0.16f))
+                                    .border(0.5.dp, WarmAmber.copy(alpha = 0.7f), RoundedCornerShape(7.dp))
+                                    .clickable { viewModel.toggleWbEyedropper() }
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                            if (spk.rawCustomWb) {
+                                Text("恢复拍摄", color = PentaxGreen, fontSize = 10.sp, modifier = Modifier.clickable { viewModel.resetRawWhiteBalanceToAsShot() })
+                            }
                         }
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

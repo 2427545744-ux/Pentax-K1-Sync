@@ -124,7 +124,10 @@ data class PostToneConfig(
     // 5. Finishing Polish: Clarity (Midtone Micro-Contrast), Output Sharpening, Optical Lens Vignette
     val clarity: Float = 0f,
     val sharpen: Float = 0f,
-    val vignette: Float = 0f
+    val vignette: Float = 0f,
+
+    // 6. Photographer-Controlled Local Masks (Radial / Linear Gradient, up to 4)
+    val localMasks: List<LocalMaskItem> = emptyList()
 ) {
     val hasWhiteBalance: Boolean
         get() = abs(temperature) >= 0.01f || abs(tint) >= 0.01f
@@ -159,6 +162,9 @@ data class PostToneConfig(
     val hasFinishingAdjust: Boolean
         get() = abs(clarity) >= 0.01f || sharpen >= 0.01f || abs(vignette) >= 0.01f || abs(dehaze) >= 0.01f
 
+    val hasLocalMasks: Boolean
+        get() = localMasks.any { !it.isIdentity }
+
     val isIdentity: Boolean
         get() = !hasWhiteBalance &&
             !hasToneAdjust &&
@@ -169,7 +175,8 @@ data class PostToneConfig(
             !hasColorBalance &&
             !hasBlendLayer &&
             !hasHslAdjust &&
-            !hasFinishingAdjust
+            !hasFinishingAdjust &&
+            !hasLocalMasks
 
     fun curveFor(channel: CurveChannel): List<Float> = when (channel) {
         CurveChannel.LUMA -> lumaCurve
@@ -233,6 +240,9 @@ data class PostToneConfig(
         put("clarity", clarity.toDouble())
         put("sharpen", sharpen.toDouble())
         put("vignette", vignette.toDouble())
+        if (localMasks.isNotEmpty()) {
+            put("localMasks", JSONArray().apply { localMasks.forEach { put(it.toJson()) } })
+        }
     }
 
     companion object {
@@ -295,7 +305,15 @@ data class PostToneConfig(
                 blueLuminance = obj.optDouble("blueLuminance", 0.0).toFloat().coerceIn(-1f, 1f),
                 clarity = obj.optDouble("clarity", 0.0).toFloat().coerceIn(-1f, 1f),
                 sharpen = obj.optDouble("sharpen", 0.0).toFloat().coerceIn(0f, 1f),
-                vignette = obj.optDouble("vignette", 0.0).toFloat().coerceIn(-1f, 1f)
+                vignette = obj.optDouble("vignette", 0.0).toFloat().coerceIn(-1f, 1f),
+                localMasks = buildList {
+                    val arr = obj.optJSONArray("localMasks")
+                    if (arr != null) {
+                        for (i in 0 until min(arr.length(), LocalMaskItem.MAX_MASKS)) {
+                            LocalMaskItem.fromJson(arr.optJSONObject(i))?.let { add(it) }
+                        }
+                    }
+                }
             )
         }
     }
@@ -718,10 +736,16 @@ object PostDarkroomAdjuster {
             val clarityVal = tone.clarity.coerceIn(-1f, 1f)
             val sharpenVal = tone.sharpen.coerceIn(0f, 1f)
             val vignetteVal = tone.vignette.coerceIn(-1f, 1f)
+            val preparedMasks = LocalMaskProcessor.prepare(tone.localMasks)
+            val doLocalMasks = preparedMasks.isNotEmpty()
+            val doLocalClarity = preparedMasks.any { abs(it.clarity) >= 0.005f }
             val doDehaze = abs(dehazeVal) >= 0.01f && w >= 16 && h >= 16
             val doClarity = abs(clarityVal) >= 0.01f && w >= 16 && h >= 16
+            val needClarityPass = (doClarity || doLocalClarity) && w >= 16 && h >= 16
             val doSharpen = sharpenVal >= 0.01f && w >= 4 && h >= 4
             val doVignette = abs(vignetteVal) >= 0.01f
+            val invWm1 = 1f / (w - 1).coerceAtLeast(1).toFloat()
+            val invHm1 = 1f / (h - 1).coerceAtLeast(1).toFloat()
 
             val toneLut = FloatArray(256)
             val shadowMaskLut = FloatArray(256)
@@ -739,8 +763,14 @@ object PostDarkroomAdjuster {
                     v = (v + sh * 0.34f * mask * shadowRamp).coerceIn(0f, 1f)
                 }
                 if (abs(hi) >= 0.01f) {
-                    val mask = v.coerceIn(0f, 1f).pow(2.4f)
-                    v = (v + hi * 0.30f * mask * (1.15f - 0.15f * v)).coerceIn(0f, 1f)
+                    val vc = v.coerceIn(0f, 1f)
+                    val mask = if (hi < 0f) {
+                        // White-anchored highlight shoulder: recovers Zone VII-IX texture without turning pure white muddy grey
+                        vc.pow(1.85f) * (1f - vc).pow(0.45f) * 1.95f
+                    } else {
+                        vc.pow(2.2f) * (1f - vc).pow(0.22f) * 1.32f
+                    }
+                    v = (v + hi * 0.30f * mask).coerceIn(0f, 1f)
                 }
                 if (abs(blk) >= 0.01f) {
                     val wBlk = (1f - (v / 0.55f).coerceIn(0f, 1f)).pow(2.2f)
@@ -1153,7 +1183,7 @@ object PostDarkroomAdjuster {
 
             var lowLuma: FloatArray? = null
             var lw = 0; var lh = 0
-            if (doClarity) {
+            if (needClarityPass) {
                 val maxLow = 144
                 val sc = maxLow.toFloat() / max(w, h).toFloat()
                 lw = (w * sc).toInt().coerceIn(24, min(w, maxLow))
@@ -1168,14 +1198,21 @@ object PostDarkroomAdjuster {
 
                 for (sy in 0 until lh) {
                     val y0 = ((sy.toLong() * h) / lh).toInt().coerceIn(0, h - 1)
+                    val ny = y0 * invHm1
                     val dOff = sy * lw
                     for (sx in 0 until lw) {
                         val x0 = ((sx.toLong() * w) / lw).toInt().coerceIn(0, w - 1)
                         var px = transformPixelStages0to5(tinyPx[dOff + sx], tmp)
                         if (doDehaze) px = applyDehazeToPixel(px, x0, y0)
-                        val pr = ((px ushr 16) and 0xFF) * inv255
-                        val pg = ((px ushr 8) and 0xFF) * inv255
-                        val pb = (px and 0xFF) * inv255
+                        var pr = ((px ushr 16) and 0xFF) * inv255
+                        var pg = ((px ushr 8) and 0xFF) * inv255
+                        var pb = (px and 0xFF) * inv255
+                        if (doLocalMasks) {
+                            tmp[0] = pr; tmp[1] = pg; tmp[2] = pb
+                            if (LocalMaskProcessor.applyToneAndColorInPlace(preparedMasks, x0 * invWm1, ny, tmp)) {
+                                pr = tmp[0]; pg = tmp[1]; pb = tmp[2]
+                            }
+                        }
                         small[dOff + sx] = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb
                     }
                 }
@@ -1191,12 +1228,11 @@ object PostDarkroomAdjuster {
             val haloPad = sharpR
             val maxBufRows = (stripCoreRows + haloPad * 2).coerceAtMost(h)
             val stripPixels = IntArray(w * maxBufRows)
-            val stripLuma = if (doClarity || doSharpen) FloatArray(w * maxBufRows) else null
+            val stripLuma = if (needClarityPass || doSharpen) FloatArray(w * maxBufRows) else null
             val stripHBlur = if (doSharpen) FloatArray(w * maxBufRows) else null
 
             val lwM1 = (lw - 1).coerceAtLeast(1)
             val lhM1 = (lh - 1).coerceAtLeast(1)
-            val clarifyGain = clarityVal * 0.65f
             val sharpGain = sharpenVal * 1.15f
             val halfW = (w * 0.5f).coerceAtLeast(1f)
             val halfH = (h * 0.5f).coerceAtLeast(1f)
@@ -1213,16 +1249,29 @@ object PostDarkroomAdjuster {
 
                 source.getPixels(stripPixels, 0, w, 0, hy0, w, bufH)
 
-                // Pass A: Per-pixel Stages 0..5 + Dehaze + Luma plane fill across [0, bufH)
+                // Pass A: Per-pixel Stages 0..5 + Dehaze + Local Masks + Luma plane fill across [0, bufH)
                 fun runStageA(ly0: Int, ly1: Int) {
                     val tmpRgb = FloatArray(3)
                     for (ly in ly0 until ly1) {
                         val gy = hy0 + ly
+                        val ny = gy * invHm1
                         val row = ly * w
                         for (x in 0 until w) {
                             val idx = row + x
                             var px = transformPixelStages0to5(stripPixels[idx], tmpRgb)
                             if (doDehaze) px = applyDehazeToPixel(px, x, gy)
+                            if (doLocalMasks) {
+                                val aM = px and 0xFF000000.toInt()
+                                tmpRgb[0] = ((px ushr 16) and 0xFF) * inv255
+                                tmpRgb[1] = ((px ushr 8) and 0xFF) * inv255
+                                tmpRgb[2] = (px and 0xFF) * inv255
+                                if (LocalMaskProcessor.applyToneAndColorInPlace(preparedMasks, x * invWm1, ny, tmpRgb)) {
+                                    px = aM or
+                                        (((tmpRgb[0] * 255f + 0.5f).toInt().coerceIn(0, 255)) shl 16) or
+                                        (((tmpRgb[1] * 255f + 0.5f).toInt().coerceIn(0, 255)) shl 8) or
+                                        ((tmpRgb[2] * 255f + 0.5f).toInt().coerceIn(0, 255))
+                                }
+                            }
                             stripPixels[idx] = px
                             if (stripLuma != null) {
                                 val r = ((px ushr 16) and 0xFF) * inv255
@@ -1266,13 +1315,14 @@ object PostDarkroomAdjuster {
                     }
                 }
 
-                // Pass B: Clarity + Proportional Unsharp Mask + Optical Vignette strictly on core rows [localCoreStart, localCoreEnd)
-                if (doClarity || doSharpen || doVignette) {
+                // Pass B: Global/Local Clarity + Proportional Unsharp Mask + Optical Vignette strictly on core rows
+                if (needClarityPass || doSharpen || doVignette) {
                     fun runStageB(ly0: Int, ly1: Int) {
                         for (ly in ly0 until ly1) {
                             val gy = hy0 + ly
+                            val ny = gy * invHm1
                             val row = ly * w
-                            val fy = if (doClarity) (gy.toFloat() / (h - 1).coerceAtLeast(1)) * lhM1 else 0f
+                            val fy = if (needClarityPass) (gy.toFloat() / (h - 1).coerceAtLeast(1)) * lhM1 else 0f
                             val sy0 = fy.toInt().coerceIn(0, lhM1)
                             val sy1 = (sy0 + 1).coerceAtMost(lhM1)
                             val wy = fy - sy0
@@ -1291,19 +1341,25 @@ object PostDarkroomAdjuster {
                                 var b = (px and 0xFF) * inv255
                                 var changed = false
 
-                                if ((doClarity || doSharpen) && stripLuma != null) {
+                                if ((needClarityPass || doSharpen) && stripLuma != null) {
                                     val lCenter = stripLuma[idx]
                                     var deltaL = 0f
-                                    if (doClarity && lowLumaSnap != null) {
-                                        val fx = (x.toFloat() / (w - 1).coerceAtLeast(1)) * lwM1
-                                        val sx0 = fx.toInt().coerceIn(0, lwM1)
-                                        val sx1 = (sx0 + 1).coerceAtMost(lwM1)
-                                        val wx = fx - sx0
-                                        val b00 = lowLumaSnap[sy0 * lwSnap + sx0]; val b10 = lowLumaSnap[sy0 * lwSnap + sx1]
-                                        val b01 = lowLumaSnap[sy1 * lwSnap + sx0]; val b11 = lowLumaSnap[sy1 * lwSnap + sx1]
-                                        val blurL = (b00 * (1f - wx) + b10 * wx) * (1f - wy) + (b01 * (1f - wx) + b11 * wx) * wy
-                                        val midWeight = (4f * lCenter * (1f - lCenter)).coerceIn(0f, 1f)
-                                        deltaL += (lCenter - blurL) * clarifyGain * midWeight
+                                    if (needClarityPass && lowLumaSnap != null) {
+                                        var effClar = clarityVal
+                                        if (doLocalClarity) {
+                                            effClar = (effClar + LocalMaskProcessor.evaluateLocalClarity(preparedMasks, x * invWm1, ny)).coerceIn(-1.2f, 1.2f)
+                                        }
+                                        if (abs(effClar) >= 0.005f) {
+                                            val fx = (x.toFloat() / (w - 1).coerceAtLeast(1)) * lwM1
+                                            val sx0 = fx.toInt().coerceIn(0, lwM1)
+                                            val sx1 = (sx0 + 1).coerceAtMost(lwM1)
+                                            val wx = fx - sx0
+                                            val b00 = lowLumaSnap[sy0 * lwSnap + sx0]; val b10 = lowLumaSnap[sy0 * lwSnap + sx1]
+                                            val b01 = lowLumaSnap[sy1 * lwSnap + sx0]; val b11 = lowLumaSnap[sy1 * lwSnap + sx1]
+                                            val blurL = (b00 * (1f - wx) + b10 * wx) * (1f - wy) + (b01 * (1f - wx) + b11 * wx) * wy
+                                            val midWeight = (4f * lCenter * (1f - lCenter)).coerceIn(0f, 1f)
+                                            deltaL += (lCenter - blurL) * (effClar * 0.65f) * midWeight
+                                        }
                                     }
                                     if (doSharpen && stripHBlur != null) {
                                         var vSum = 0f
@@ -1395,8 +1451,10 @@ object PostDarkroomAdjuster {
     }
 
     /**
-     * Generates a lightweight preview overlay marking blown highlights (RGB >= 252 in crimson red)
-     * and crushed shadows (RGB <= 3 in cobalt blue) for Zone-System exposure & Whites/Blacks precision!
+     * Generates a 3-tier preview clipping overlay for Ansel Adams Zone-System precision:
+     * - Crimson Red (0xFFFF2D55): 3-channel blown white (R,G,B >= 252)
+     * - Amber Orange (0xFFFF9F0A): Single/dual-channel highlight clip (max >= 253, e.g. yellow walls/neon/sky)
+     * - Cobalt Blue (0xFF0A84FF): Crushed shadows (R,G,B <= 3)
      */
     suspend fun renderClippingOverlay(source: Bitmap): Bitmap = withContext(Dispatchers.Default) {
         val w = source.width
@@ -1415,9 +1473,11 @@ object PostDarkroomAdjuster {
                 val g = (px ushr 8) and 0xFF
                 val b = px and 0xFF
                 if (r >= 252 && g >= 252 && b >= 252) {
-                    buf[i] = 0xFFFF2D55.toInt() // Blown highlight warning (crimson red)
+                    buf[i] = 0xFFFF2D55.toInt() // 3-channel blown highlight (crimson red)
+                } else if (max(r, max(g, b)) >= 253) {
+                    buf[i] = 0xFFFF9F0A.toInt() // Single/dual-channel highlight clip (amber orange)
                 } else if (r <= 3 && g <= 3 && b <= 3) {
-                    buf[i] = 0xFF0A84FF.toInt() // Crushed black warning (cobalt blue)
+                    buf[i] = 0xFF0A84FF.toInt() // Crushed shadow (cobalt blue)
                 }
             }
             out.setPixels(buf, 0, w, 0, y0, w, curH)
