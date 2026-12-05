@@ -75,7 +75,10 @@ cp -R "$ENGINE_DIR/resources/." "$ASSETS_DIR/"
 
 if [ -d "$ENGINE_DIR/resources_product/profiles" ]; then
   mkdir -p "$ASSETS_DIR/profiles"
-  cp "$ENGINE_DIR/resources_product/profiles/"*.json "$ASSETS_DIR/profiles/"
+  PROFILE_JSONS=("$ENGINE_DIR/resources_product/profiles/"*.json)
+  if [ "${#PROFILE_JSONS[@]}" -gt 0 ]; then
+    cp "${PROFILE_JSONS[@]}" "$ASSETS_DIR/profiles/"
+  fi
 fi
 if [ -f "$ENGINE_DIR/resources_product/neutral_print_filters_colour.json" ]; then
   cp "$ENGINE_DIR/resources_product/neutral_print_filters_colour.json" "$ASSETS_DIR/"

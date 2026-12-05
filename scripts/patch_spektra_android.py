@@ -33,7 +33,7 @@ def patch_cam16_jthread(engine_dir: str):
         });
         for (size_t li = 0; li < kCmaxNL; li += 4) row(li);"""
 
-    new_block = """        // ANDROID_STD_THREAD_PATCH: Android NDK libc++ disables experimental std::jthread by default
+    new_block = """        // ANDROID_STD_THREAD_PATCH: Android NDK libc++ disables experimental jthread by default
         std::vector<std::thread> workers;
         workers.reserve(3);
         try {
